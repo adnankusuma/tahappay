@@ -1,0 +1,373 @@
+#![no_std]
+
+//! TahapPay: milestone escrow for freelance work on Stellar.
+//!
+//! One contract instance holds the money for one job. The payer funds the
+//! full amount up front, the freelancer anchors a hash of the delivered
+//! work for each milestone, and then one of three things can happen:
+//!
+//! 1. The payer approves and the milestone is paid straight away.
+//! 2. The payer stays silent past the review window and the freelancer
+//!    claims the milestone without needing the payer online.
+//! 3. The payer disputes inside the window. The money stays locked
+//!    until both sides sign the same split.
+//!
+//! Milestones that are never submitted can be reclaimed by the payer
+//! after the job deadline. Nothing in here trusts an off-chain server:
+//! every state change is an on-chain call with an event, so the whole
+//! history of a job can be rebuilt from the ledger alone.
+
+use soroban_sdk::{
+    contract, contracterror, contractimpl, contracttype, symbol_short, token, Address, BytesN,
+    Env, Vec,
+};
+
+const MAX_MILESTONES: u32 = 10;
+const MIN_REVIEW_WINDOW: u64 = 60; // one minute, handy for demos and tests
+const MAX_REVIEW_WINDOW: u64 = 30 * 24 * 60 * 60; // thirty days
+
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum Error {
+    AlreadyFunded = 1,
+    NotFunded = 2,
+    WrongState = 3,
+    BadIndex = 4,
+    BadAmount = 5,
+    BadWindow = 6,
+    BadDeadline = 7,
+    SameParty = 8,
+    TooManyMilestones = 9,
+    ReviewWindowOpen = 10,
+    ReviewWindowClosed = 11,
+    DeadlineNotReached = 12,
+    OutOfOrder = 13,
+    BadSplit = 14,
+}
+
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MilestoneState {
+    Pending = 0,
+    Submitted = 1,
+    Disputed = 2,
+    Released = 3,
+    Resolved = 4,
+    Refunded = 5,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Milestone {
+    pub amount: i128,
+    pub state: MilestoneState,
+    /// Hash of the delivered work (for example the SHA-256 of a zip or a
+    /// git commit). Zero until the freelancer submits.
+    pub proof_hash: BytesN<32>,
+    pub submitted_at: u64,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Job {
+    pub payer: Address,
+    pub freelancer: Address,
+    pub token: Address,
+    pub total: i128,
+    pub funded: bool,
+    pub review_window: u64,
+    pub deadline: u64,
+    pub milestones: Vec<Milestone>,
+}
+
+#[contracttype]
+enum DataKey {
+    Job,
+}
+
+#[contract]
+pub struct TahapPay;
+
+#[contractimpl]
+impl TahapPay {
+    /// Create the escrow for one job. `amounts` holds one entry per
+    /// milestone, in the token's smallest unit. The contract starts
+    /// unfunded; call `fund` next.
+    pub fn __constructor(
+        env: Env,
+        payer: Address,
+        freelancer: Address,
+        token: Address,
+        amounts: Vec<i128>,
+        review_window: u64,
+        deadline: u64,
+    ) -> Result<(), Error> {
+        if payer == freelancer {
+            return Err(Error::SameParty);
+        }
+        if amounts.is_empty() {
+            return Err(Error::BadAmount);
+        }
+        if amounts.len() > MAX_MILESTONES {
+            return Err(Error::TooManyMilestones);
+        }
+        if !(MIN_REVIEW_WINDOW..=MAX_REVIEW_WINDOW).contains(&review_window) {
+            return Err(Error::BadWindow);
+        }
+        if deadline <= env.ledger().timestamp() {
+            return Err(Error::BadDeadline);
+        }
+
+        let mut total: i128 = 0;
+        let mut milestones = Vec::new(&env);
+        for amount in amounts.iter() {
+            if amount <= 0 {
+                return Err(Error::BadAmount);
+            }
+            total = total.checked_add(amount).ok_or(Error::BadAmount)?;
+            milestones.push_back(Milestone {
+                amount,
+                state: MilestoneState::Pending,
+                proof_hash: BytesN::from_array(&env, &[0u8; 32]),
+                submitted_at: 0,
+            });
+        }
+
+        let job = Job {
+            payer,
+            freelancer,
+            token,
+            total,
+            funded: false,
+            review_window,
+            deadline,
+            milestones,
+        };
+        env.storage().instance().set(&DataKey::Job, &job);
+        env.events()
+            .publish((symbol_short!("created"),), job.total);
+        Ok(())
+    }
+
+    /// The payer moves the full job amount into the contract. This can
+    /// only happen once, so the freelancer can rely on the balance.
+    pub fn fund(env: Env) -> Result<(), Error> {
+        let mut job = Self::load(&env);
+        if job.funded {
+            return Err(Error::AlreadyFunded);
+        }
+        job.payer.require_auth();
+        job.funded = true;
+        Self::save(&env, &job);
+
+        let client = token::Client::new(&env, &job.token);
+        client.transfer(&job.payer, &env.current_contract_address(), &job.total);
+        env.events().publish((symbol_short!("funded"),), job.total);
+        Ok(())
+    }
+
+    /// The freelancer anchors the hash of the delivered work. Milestones
+    /// are submitted in order; skipping ahead is rejected so the payer
+    /// always reviews the oldest open piece of work first.
+    pub fn submit_proof(env: Env, index: u32, proof_hash: BytesN<32>) -> Result<(), Error> {
+        let mut job = Self::load(&env);
+        if !job.funded {
+            return Err(Error::NotFunded);
+        }
+        job.freelancer.require_auth();
+
+        let mut milestone = Self::milestone(&job, index)?;
+        if milestone.state != MilestoneState::Pending {
+            return Err(Error::WrongState);
+        }
+        for earlier in job.milestones.iter().take(index as usize) {
+            if earlier.state == MilestoneState::Pending
+                || earlier.state == MilestoneState::Submitted
+                || earlier.state == MilestoneState::Disputed
+            {
+                return Err(Error::OutOfOrder);
+            }
+        }
+
+        milestone.state = MilestoneState::Submitted;
+        milestone.proof_hash = proof_hash.clone();
+        milestone.submitted_at = env.ledger().timestamp();
+        job.milestones.set(index, milestone);
+        Self::save(&env, &job);
+        env.events()
+            .publish((symbol_short!("submitted"), index), proof_hash);
+        Ok(())
+    }
+
+    /// The payer is happy with the work and releases the milestone now.
+    pub fn approve(env: Env, index: u32) -> Result<(), Error> {
+        let mut job = Self::load(&env);
+        job.payer.require_auth();
+        let mut milestone = Self::milestone(&job, index)?;
+        if milestone.state != MilestoneState::Submitted {
+            return Err(Error::WrongState);
+        }
+        milestone.state = MilestoneState::Released;
+        let amount = milestone.amount;
+        job.milestones.set(index, milestone);
+        Self::save(&env, &job);
+        Self::pay(&env, &job, &job.freelancer.clone(), amount);
+        env.events()
+            .publish((symbol_short!("released"), index), amount);
+        Ok(())
+    }
+
+    /// The review window passed with no dispute, so the freelancer can
+    /// take the milestone even if the payer never comes back online.
+    pub fn claim_after_window(env: Env, index: u32) -> Result<(), Error> {
+        let mut job = Self::load(&env);
+        job.freelancer.require_auth();
+        let mut milestone = Self::milestone(&job, index)?;
+        if milestone.state != MilestoneState::Submitted {
+            return Err(Error::WrongState);
+        }
+        let claimable_at = milestone
+            .submitted_at
+            .checked_add(job.review_window)
+            .ok_or(Error::BadWindow)?;
+        if env.ledger().timestamp() < claimable_at {
+            return Err(Error::ReviewWindowOpen);
+        }
+        milestone.state = MilestoneState::Released;
+        let amount = milestone.amount;
+        job.milestones.set(index, milestone);
+        Self::save(&env, &job);
+        Self::pay(&env, &job, &job.freelancer.clone(), amount);
+        env.events()
+            .publish((symbol_short!("released"), index), amount);
+        Ok(())
+    }
+
+    /// The payer disputes inside the review window. After this the
+    /// milestone can only move through `resolve`, signed by both sides.
+    pub fn dispute(env: Env, index: u32) -> Result<(), Error> {
+        let mut job = Self::load(&env);
+        job.payer.require_auth();
+        let mut milestone = Self::milestone(&job, index)?;
+        if milestone.state != MilestoneState::Submitted {
+            return Err(Error::WrongState);
+        }
+        let window_ends = milestone
+            .submitted_at
+            .checked_add(job.review_window)
+            .ok_or(Error::BadWindow)?;
+        if env.ledger().timestamp() >= window_ends {
+            return Err(Error::ReviewWindowClosed);
+        }
+        milestone.state = MilestoneState::Disputed;
+        job.milestones.set(index, milestone);
+        Self::save(&env, &job);
+        env.events().publish((symbol_short!("disputed"), index), ());
+        Ok(())
+    }
+
+    /// Settle a disputed milestone. Both parties must sign the same
+    /// split; `freelancer_bps` is the freelancer's share in basis
+    /// points (10_000 means everything). Rounding dust goes to the
+    /// payer, so the two payouts always add up to the milestone amount.
+    pub fn resolve(env: Env, index: u32, freelancer_bps: u32) -> Result<(), Error> {
+        if freelancer_bps > 10_000 {
+            return Err(Error::BadSplit);
+        }
+        let mut job = Self::load(&env);
+        job.payer.require_auth();
+        job.freelancer.require_auth();
+        let mut milestone = Self::milestone(&job, index)?;
+        if milestone.state != MilestoneState::Disputed {
+            return Err(Error::WrongState);
+        }
+        let amount = milestone.amount;
+        let freelancer_share = amount
+            .checked_mul(freelancer_bps as i128)
+            .ok_or(Error::BadAmount)?
+            / 10_000;
+        let payer_share = amount - freelancer_share;
+
+        milestone.state = MilestoneState::Resolved;
+        job.milestones.set(index, milestone);
+        Self::save(&env, &job);
+
+        if freelancer_share > 0 {
+            Self::pay(&env, &job, &job.freelancer.clone(), freelancer_share);
+        }
+        if payer_share > 0 {
+            Self::pay(&env, &job, &job.payer.clone(), payer_share);
+        }
+        env.events().publish(
+            (symbol_short!("resolved"), index),
+            (freelancer_share, payer_share),
+        );
+        Ok(())
+    }
+
+    /// After the job deadline the payer takes back every milestone that
+    /// was never submitted. Submitted work is untouched: it still goes
+    /// through approval, the review window, or a dispute.
+    pub fn reclaim_unsubmitted(env: Env) -> Result<i128, Error> {
+        let mut job = Self::load(&env);
+        if !job.funded {
+            return Err(Error::NotFunded);
+        }
+        job.payer.require_auth();
+        if env.ledger().timestamp() < job.deadline {
+            return Err(Error::DeadlineNotReached);
+        }
+
+        let mut refund: i128 = 0;
+        for index in 0..job.milestones.len() {
+            let mut milestone = job.milestones.get_unchecked(index);
+            if milestone.state == MilestoneState::Pending {
+                milestone.state = MilestoneState::Refunded;
+                refund = refund.checked_add(milestone.amount).ok_or(Error::BadAmount)?;
+                job.milestones.set(index, milestone);
+            }
+        }
+        if refund == 0 {
+            return Err(Error::WrongState);
+        }
+        Self::save(&env, &job);
+        Self::pay(&env, &job, &job.payer.clone(), refund);
+        env.events().publish((symbol_short!("refunded"),), refund);
+        Ok(refund)
+    }
+
+    /// Read the whole job in one call. The web page uses this to render
+    /// the audit trail without an indexer.
+    pub fn get_job(env: Env) -> Job {
+        Self::load(&env)
+    }
+
+    fn load(env: &Env) -> Job {
+        env.storage()
+            .instance()
+            .get(&DataKey::Job)
+            .expect("job not created")
+    }
+
+    fn save(env: &Env, job: &Job) {
+        env.storage().instance().set(&DataKey::Job, job);
+        // Keep the instance alive while money is still inside. The TTL
+        // bump is generous because a job can sit in dispute for weeks.
+        env.storage()
+            .instance()
+            .extend_ttl(100_000, 1_000_000);
+    }
+
+    fn milestone(job: &Job, index: u32) -> Result<Milestone, Error> {
+        job.milestones.get(index).ok_or(Error::BadIndex)
+    }
+
+    fn pay(env: &Env, job: &Job, to: &Address, amount: i128) {
+        let client = token::Client::new(env, &job.token);
+        client.transfer(&env.current_contract_address(), to, &amount);
+    }
+}
+
+#[cfg(test)]
+mod test;

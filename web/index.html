@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TahapPay — milestone escrow on Stellar</title>
+<style>
+  :root {
+    --ink: #14201a;
+    --paper: #f7f4ec;
+    --accent: #0e7a4f;
+    --accent-soft: #dcefe4;
+    --warn: #b3541e;
+    --line: #d8d2c2;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: Georgia, "Times New Roman", serif;
+    background: var(--paper);
+    color: var(--ink);
+    line-height: 1.55;
+  }
+  main { max-width: 760px; margin: 0 auto; padding: 48px 20px 80px; }
+  h1 { font-size: 44px; margin: 0 0 8px; letter-spacing: -0.5px; }
+  h1 .pay { color: var(--accent); }
+  .lede { font-size: 19px; margin: 0 0 32px; }
+  h2 { font-size: 22px; margin: 40px 0 12px; }
+  .steps { display: grid; gap: 12px; }
+  .step {
+    background: #fffdf7;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 14px 18px;
+  }
+  .step b { color: var(--accent); }
+  .lookup {
+    background: var(--accent-soft);
+    border: 1px solid var(--accent);
+    border-radius: 10px;
+    padding: 18px;
+  }
+  .lookup label { display: block; font-weight: bold; margin-bottom: 8px; }
+  .lookup .row { display: flex; gap: 8px; flex-wrap: wrap; }
+  .lookup input {
+    flex: 1 1 320px;
+    font-family: ui-monospace, Menlo, monospace;
+    font-size: 14px;
+    padding: 10px 12px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: #fff;
+  }
+  .lookup button {
+    font: inherit;
+    font-weight: bold;
+    padding: 10px 20px;
+    border: 0;
+    border-radius: 8px;
+    background: var(--accent);
+    color: #fff;
+    cursor: pointer;
+  }
+  .lookup button:disabled { opacity: 0.55; cursor: wait; }
+  #result { margin-top: 16px; }
+  #result:empty { margin-top: 0; }
+  .error { color: var(--warn); font-weight: bold; }
+  table { width: 100%; border-collapse: collapse; background: #fffdf7; }
+  th, td {
+    text-align: left;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--line);
+    font-size: 15px;
+    vertical-align: top;
+  }
+  td.mono, .mono { font-family: ui-monospace, Menlo, monospace; font-size: 13px; word-break: break-all; }
+  .state { font-weight: bold; }
+  .state.released, .state.resolved { color: var(--accent); }
+  .state.disputed { color: var(--warn); }
+  footer { margin-top: 56px; font-size: 14px; color: #5a655e; }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Tahap<span class="pay">Pay</span></h1>
+  <p class="lede">
+    Milestone escrow for freelance work on Stellar. The client locks the
+    money before work starts. The freelancer anchors a hash of each
+    delivery. If the client approves, the milestone pays out. If the
+    client goes silent past the review window, the freelancer claims it
+    anyway. Silence stops being a way to stall a payment.
+  </p>
+
+  <div class="steps">
+    <div class="step"><b>1. Fund.</b> The payer locks the full job amount in a Soroban contract, split into milestones.</div>
+    <div class="step"><b>2. Deliver.</b> The freelancer submits the hash of the work. That starts the review window.</div>
+    <div class="step"><b>3. Approve, or stay silent.</b> Approval pays now. Silence pays when the window ends.</div>
+    <div class="step"><b>4. Dispute.</b> Inside the window the payer can freeze a milestone. It then only moves when both sides sign the same split.</div>
+  </div>
+
+  <h2>Look up a job</h2>
+  <div class="lookup">
+    <label for="contract-id">Contract id (testnet)</label>
+    <div class="row">
+      <input id="contract-id" placeholder="C..." value="CB5VNFNLX5DAAQSXD5WKFXWARBQHCY7LBMNTI3OEMH6Y7S7ZERDDCQQC" autocomplete="off" spellcheck="false">
+      <button id="lookup-button" type="button">Read job</button>
+    </div>
+    <div id="result" aria-live="polite"></div>
+  </div>
+
+  <h2>Why</h2>
+  <p>
+    Freelance platforms solve the trust problem by standing in the
+    middle, taking a cut, and holding everyone's money in their own
+    accounts. TahapPay keeps the two parts that matter — money locked
+    before work starts, and a deadline after which silence means yes —
+    and drops the platform. Every step is an on-chain call with an
+    event, so the history of a job can be rebuilt from the ledger
+    alone, with no server and no account.
+  </p>
+
+  <footer>
+    Built for Stellar Hacks: Full Orbit. Testnet only, not audited, do
+    not put real money in it yet.
+  </footer>
+</main>
+
+<script type="module">
+  import {
+    rpc,
+    Contract,
+    TransactionBuilder,
+    Networks,
+    BASE_FEE,
+    Account,
+    scValToNative,
+  } from "https://cdn.jsdelivr.net/npm/@stellar/stellar-sdk@17.5.0/+esm";
+
+  const RPC_URL = "https://soroban-testnet.stellar.org";
+  // A well-known unfunded account works as the simulation source; the
+  // call is read-only and never submitted.
+  const SIM_SOURCE = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+  const STATE_NAMES = ["Pending", "Submitted", "Disputed", "Released", "Resolved", "Refunded"];
+
+  const input = document.getElementById("contract-id");
+  const button = document.getElementById("lookup-button");
+  const result = document.getElementById("result");
+
+  function shortHash(bytes) {
+    const list = Array.isArray(bytes) || bytes instanceof Uint8Array
+      ? [...bytes]
+      : Object.values(bytes);
+    const hex = list.map((b) => b.toString(16).padStart(2, "0")).join("");
+    return /^0+$/.test(hex) ? "—" : hex.slice(0, 16) + "…";
+  }
+
+  function render(job) {
+    const rows = job.milestones.map((m, i) => {
+      const state = STATE_NAMES[m.state] ?? String(m.state);
+      const submitted = m.submitted_at > 0
+        ? new Date(Number(m.submitted_at) * 1000).toLocaleString()
+        : "—";
+      return `<tr>
+        <td>${i + 1}</td>
+        <td>${(Number(m.amount) / 10_000_000).toLocaleString()} XLM</td>
+        <td class="state ${state.toLowerCase()}">${state}</td>
+        <td class="mono">${shortHash(m.proof_hash)}</td>
+        <td>${submitted}</td>
+      </tr>`;
+    }).join("");
+
+    result.innerHTML = `
+      <p>
+        Payer <span class="mono">${job.payer}</span><br>
+        Freelancer <span class="mono">${job.freelancer}</span><br>
+        Total ${(Number(job.total) / 10_000_000).toLocaleString()} XLM ·
+        ${job.funded ? "funded" : "not funded yet"} ·
+        review window ${Number(job.review_window) / 3600} h ·
+        deadline ${new Date(Number(job.deadline) * 1000).toLocaleString()}
+      </p>
+      <table>
+        <thead><tr><th>#</th><th>Amount</th><th>State</th><th>Proof hash</th><th>Submitted</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>`;
+  }
+
+  async function lookup() {
+    const contractId = input.value.trim();
+    if (!/^C[A-Z2-7]{55}$/.test(contractId)) {
+      result.innerHTML = `<p class="error">That does not look like a contract id. It should start with C and be 56 characters.</p>`;
+      return;
+    }
+    button.disabled = true;
+    result.innerHTML = "<p>Reading from testnet…</p>";
+    try {
+      const server = new rpc.Server(RPC_URL);
+      const contract = new Contract(contractId);
+      const tx = new TransactionBuilder(new Account(SIM_SOURCE, "0"), {
+        fee: BASE_FEE,
+        networkPassphrase: Networks.TESTNET,
+      })
+        .addOperation(contract.call("get_job"))
+        .setTimeout(30)
+        .build();
+      const sim = await server.simulateTransaction(tx);
+      if (rpc.Api.isSimulationError(sim)) {
+        throw new Error(sim.error);
+      }
+      render(scValToNative(sim.result.retval));
+    } catch (err) {
+      result.innerHTML = `<p class="error">Could not read that job: ${err.message}</p>`;
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  button.addEventListener("click", lookup);
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") lookup();
+  });
+
+  // Allow links like index.html?contract=C... from the demo output.
+  const fromUrl = new URLSearchParams(location.search).get("contract");
+  if (fromUrl) {
+    input.value = fromUrl;
+    lookup();
+  }
+</script>
+</body>
+</html>

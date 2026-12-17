@@ -1,0 +1,17 @@
+{
+  "name": "tahappay",
+  "version": "0.1.0",
+  "description": "Milestone escrow for freelance work, built on Stellar.",
+  "scripts": {
+    "demo": "node scripts/demo.mjs",
+    "test": "cargo test"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "@stellar/stellar-sdk": "^17.5.0"
+  },
+  "private": true,
+  "type": "module"
+}

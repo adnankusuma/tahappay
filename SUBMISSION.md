@@ -1,0 +1,63 @@
+# TahapPay
+
+Milestone escrow for freelance work on Stellar.
+
+## The problem
+
+I am from Indonesia, and a lot of freelancers here work for clients
+abroad. The trust problem never changes: the client does not want to
+pay before the work exists, and the freelancer does not want to work
+before the money exists. Platforms solve it by standing in the middle
+and taking a cut, and the worst part is not even the cut. It is that a
+client who goes silent can stall a payment for weeks, and the
+freelancer has no move to make.
+
+## What I built
+
+TahapPay puts the money in a Soroban contract before work starts,
+split into milestones. The freelancer delivers a milestone and anchors
+the hash of the work on-chain. That starts a review window. The payer
+can approve and pay immediately, or dispute inside the window, which
+freezes the milestone until both sides sign the same split. If the
+payer does nothing, the window runs out and the freelancer claims the
+milestone without them. Silence means yes, enforced by the contract
+instead of by a support ticket.
+
+Milestones that are never submitted go back to the payer after the job
+deadline, so the payer is not locked in forever either. Every step
+emits an event, so the history of a job can be rebuilt from the ledger
+with no server and no indexer.
+
+## It runs
+
+Testnet contract:
+CB5VNFNLX5DAAQSXD5WKFXWARBQHCY7LBMNTI3OEMH6Y7S7ZERDDCQQC
+
+That job funded 10 XLM across two milestones. The first was submitted
+and approved. The second was submitted, disputed, and settled 60/40
+with both signatures. All seven transaction hashes are in the README,
+and the contract balance ended at zero.
+
+To run it yourself: stellar contract build, npm install, then node
+scripts/demo.mjs. The demo makes its own testnet accounts, so there is
+nothing to set up first. There is also a single static page in web/
+that reads any job straight from Soroban RPC.
+
+## Testing
+
+Twelve contract tests, all passing. They cover the happy path, the
+silent-payer claim at the exact second the window ends, a dispute
+freezing both sides out, split rounding where the dust goes to the
+payer and the payouts always add up, reclaiming unsubmitted
+milestones, submitted work surviving the deadline, out-of-order
+submissions, double funding, double release, and constructor
+validation.
+
+## What is not done
+
+It is testnet only and unaudited. A disputed milestone needs both
+sides to agree on a split; there is no arbitrator yet, because picking
+who gets to arbitrate is its own problem and I would rather ship the
+honest version than a fake one. The proof hash shows a file existed at
+a point in time, not that the work is good. That judgement is what the
+review window is for.

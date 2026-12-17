@@ -1,0 +1,208 @@
+// End-to-end demo on Stellar testnet.
+//
+// Creates two throwaway accounts, funds them from friendbot, deploys
+// the TahapPay contract, and walks one job through every path:
+// fund, submit, approve, submit, dispute, resolve. Every transaction
+// hash is printed so each step can be checked on an explorer.
+//
+// Build the contract first (stellar contract build), then:
+//   node scripts/demo.mjs
+
+import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+  rpc,
+  Keypair,
+  Contract,
+  TransactionBuilder,
+  Networks,
+  BASE_FEE,
+  Operation,
+  Address,
+  xdr,
+  nativeToScVal,
+  scValToNative,
+  authorizeEntry,
+  inspectAuthEntry,
+  hash,
+} from "@stellar/stellar-sdk";
+
+const RPC_URL = process.env.RPC_URL ?? "https://soroban-testnet.stellar.org";
+const PASSPHRASE = Networks.TESTNET;
+const server = new rpc.Server(RPC_URL);
+
+const payer = Keypair.random();
+const freelancer = Keypair.random();
+
+async function fundFromFriendbot(keypair) {
+  const res = await fetch(
+    `https://friendbot.stellar.org/?addr=${keypair.publicKey()}`,
+  );
+  if (!res.ok) throw new Error(`friendbot failed for ${keypair.publicKey()}`);
+}
+
+async function send(tx, signers) {
+  const prepared = await server.prepareTransaction(tx);
+  // Sign any authorization entries that belong to our extra signers.
+  // The source account's own invocation needs no separate entry.
+  const latest = await server.getLatestLedger();
+  for (const op of prepared.operations) {
+    if (!op.auth) continue;
+    for (let i = 0; i < op.auth.length; i++) {
+      const entry = op.auth[i];
+      const { address } = inspectAuthEntry(entry);
+      if (!address) continue;
+      const signer = signers.find((kp) => kp.publicKey() === address);
+      if (signer) {
+        op.auth[i] = await authorizeEntry(
+          entry,
+          signer,
+          latest.sequence + 100,
+          PASSPHRASE,
+        );
+      }
+    }
+  }
+  // Only the source account signs the envelope. Extra parties sign
+  // their authorization entries above; an extra envelope signature
+  // is rejected as tx_bad_auth_extra.
+  prepared.sign(signers[0]);
+  const sent = await server.sendTransaction(prepared);
+  if (sent.status === "ERROR") {
+    throw new Error(`send failed: ${JSON.stringify(sent.errorResult)}`);
+  }
+  let result = await server.getTransaction(sent.hash);
+  while (result.status === "NOT_FOUND") {
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    result = await server.getTransaction(sent.hash);
+  }
+  if (result.status !== "SUCCESS") {
+    throw new Error(`transaction ${sent.hash} failed: ${result.status}`);
+  }
+  return { hash: sent.hash, result };
+}
+
+async function buildTx(source, operation) {
+  const account = await server.getAccount(source.publicKey());
+  return new TransactionBuilder(account, {
+    fee: BASE_FEE,
+    networkPassphrase: PASSPHRASE,
+  })
+    .addOperation(operation)
+    .setTimeout(60)
+    .build();
+}
+
+async function invoke(contractId, source, signers, method, ...args) {
+  const contract = new Contract(contractId);
+  const tx = await buildTx(source, contract.call(method, ...args));
+  const { hash: txHash, result } = await send(tx, signers);
+  console.log(`  ${method} -> ${txHash}`);
+  return result.returnValue ? scValToNative(result.returnValue) : null;
+}
+
+console.log("Payer:     ", payer.publicKey());
+console.log("Freelancer:", freelancer.publicKey());
+await fundFromFriendbot(payer);
+await fundFromFriendbot(freelancer);
+console.log("Both accounts funded from friendbot.");
+
+// Upload the contract code.
+const wasm = readFileSync(
+  new URL("../target/wasm32v1-none/release/tahappay.wasm", import.meta.url),
+);
+const uploadTx = await buildTx(
+  payer,
+  Operation.uploadContractWasm({ wasm }),
+);
+const { hash: uploadHash } = await send(uploadTx, [payer]);
+const wasmHash = hash(wasm);
+console.log("WASM uploaded:", uploadHash);
+
+// Deploy one job: milestones of 3 and 7 XLM, one-hour review window,
+// deadline tomorrow. The token is the native XLM contract.
+const nativeToken = Address.fromString(
+  // Derived below from the network instead of hardcoding an id.
+  (await import("@stellar/stellar-sdk")).Asset.native().contractId(PASSPHRASE),
+);
+const deadline = Math.floor(Date.now() / 1000) + 86400;
+const deployTx = await buildTx(
+  payer,
+  Operation.createCustomContract({
+    address: new Address(payer.publicKey()),
+    wasmHash,
+    constructorArgs: [
+      new Address(payer.publicKey()).toScVal(),
+      new Address(freelancer.publicKey()).toScVal(),
+      nativeToken.toScVal(),
+      xdr.ScVal.scvVec([
+        nativeToScVal(30_000_000n, { type: "i128" }),
+        nativeToScVal(70_000_000n, { type: "i128" }),
+      ]),
+      nativeToScVal(3600n, { type: "u64" }),
+      nativeToScVal(BigInt(deadline), { type: "u64" }),
+    ],
+  }),
+);
+const { hash: deployHash, result: deployResult } = await send(deployTx, [
+  payer,
+]);
+const contractId = Address.fromScVal(deployResult.returnValue).toString();
+console.log("Contract:  ", contractId);
+console.log("Deploy tx: ", deployHash);
+
+const proof = (text) =>
+  xdr.ScVal.scvBytes(createHash("sha256").update(text).digest());
+
+console.log("Funding 10 XLM into escrow...");
+await invoke(contractId, payer, [payer], "fund");
+
+console.log("Milestone 1: freelancer delivers, payer approves...");
+await invoke(
+  contractId,
+  freelancer,
+  [freelancer],
+  "submit_proof",
+  nativeToScVal(0, { type: "u32" }),
+  proof("milestone one delivery"),
+);
+await invoke(
+  contractId,
+  payer,
+  [payer],
+  "approve",
+  nativeToScVal(0, { type: "u32" }),
+);
+
+console.log("Milestone 2: freelancer delivers, payer disputes, both settle 60/40...");
+await invoke(
+  contractId,
+  freelancer,
+  [freelancer],
+  "submit_proof",
+  nativeToScVal(1, { type: "u32" }),
+  proof("milestone two delivery"),
+);
+await invoke(
+  contractId,
+  payer,
+  [payer],
+  "dispute",
+  nativeToScVal(1, { type: "u32" }),
+);
+await invoke(
+  contractId,
+  payer,
+  [payer, freelancer],
+  "resolve",
+  nativeToScVal(1, { type: "u32" }),
+  nativeToScVal(6000, { type: "u32" }),
+);
+
+const job = await invoke(contractId, payer, [payer], "get_job");
+console.log("\nFinal job state:");
+console.log(JSON.stringify(job, (_, v) => (typeof v === "bigint" ? v.toString() : v), 2));
+console.log(
+  `\nExplorer: https://stellar.expert/explorer/testnet/contract/${contractId}`,
+);
+console.log(`Web view: web/index.html?contract=${contractId}`);

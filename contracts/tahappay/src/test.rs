@@ -1,0 +1,315 @@
+use super::*;
+use soroban_sdk::{
+    testutils::{Address as _, Ledger},
+    token, Address, BytesN, Env, Vec,
+};
+
+struct Setup {
+    env: Env,
+    payer: Address,
+    freelancer: Address,
+    token: Address,
+    contract: Address,
+}
+
+fn setup(amounts: &[i128], review_window: u64, deadline_offset: u64) -> Setup {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().with_mut(|ledger| ledger.timestamp = 1_000_000);
+
+    let payer = Address::generate(&env);
+    let freelancer = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = env
+        .register_stellar_asset_contract_v2(token_admin.clone())
+        .address();
+    token::StellarAssetClient::new(&env, &token).mint(&payer, &10_000_000);
+
+    let mut amounts_vec = Vec::new(&env);
+    for amount in amounts {
+        amounts_vec.push_back(*amount);
+    }
+    let contract = env.register(
+        TahapPay,
+        (
+            payer.clone(),
+            freelancer.clone(),
+            token.clone(),
+            amounts_vec,
+            review_window,
+            1_000_000 + deadline_offset,
+        ),
+    );
+    Setup {
+        env,
+        payer,
+        freelancer,
+        token,
+        contract,
+    }
+}
+
+fn client(setup: &Setup) -> TahapPayClient<'_> {
+    TahapPayClient::new(&setup.env, &setup.contract)
+}
+
+fn balance(setup: &Setup, who: &Address) -> i128 {
+    token::Client::new(&setup.env, &setup.token).balance(who)
+}
+
+fn hash(env: &Env, byte: u8) -> BytesN<32> {
+    BytesN::from_array(env, &[byte; 32])
+}
+
+fn advance(env: &Env, seconds: u64) {
+    env.ledger()
+        .with_mut(|ledger| ledger.timestamp += seconds);
+}
+
+#[test]
+fn happy_path_approve_releases_each_milestone() {
+    let setup = setup(&[300, 700], 3600, 86_400);
+    let client = client(&setup);
+    client.fund();
+    assert_eq!(balance(&setup, &setup.contract), 1000);
+
+    client.submit_proof(&0, &hash(&setup.env, 1));
+    client.approve(&0);
+    assert_eq!(balance(&setup, &setup.freelancer), 300);
+
+    client.submit_proof(&1, &hash(&setup.env, 2));
+    client.approve(&1);
+    assert_eq!(balance(&setup, &setup.freelancer), 1000);
+    assert_eq!(balance(&setup, &setup.contract), 0);
+}
+
+#[test]
+fn silent_payer_cannot_block_payment_forever() {
+    let setup = setup(&[500], 3600, 86_400);
+    let client = client(&setup);
+    client.fund();
+    client.submit_proof(&0, &hash(&setup.env, 7));
+
+    // One second before the window ends the claim must still fail.
+    advance(&setup.env, 3599);
+    assert_eq!(
+        client.try_claim_after_window(&0),
+        Err(Ok(Error::ReviewWindowOpen))
+    );
+
+    advance(&setup.env, 1);
+    client.claim_after_window(&0);
+    assert_eq!(balance(&setup, &setup.freelancer), 500);
+}
+
+#[test]
+fn dispute_freezes_then_both_sign_the_split() {
+    let setup = setup(&[1000], 3600, 86_400);
+    let client = client(&setup);
+    client.fund();
+    client.submit_proof(&0, &hash(&setup.env, 3));
+    client.dispute(&0);
+
+    // Neither side can move disputed money alone.
+    assert_eq!(client.try_approve(&0), Err(Ok(Error::WrongState)));
+    advance(&setup.env, 7200);
+    assert_eq!(
+        client.try_claim_after_window(&0),
+        Err(Ok(Error::WrongState))
+    );
+
+    let payer_before = balance(&setup, &setup.payer);
+    client.resolve(&0, &6000);
+    assert_eq!(balance(&setup, &setup.freelancer), 600);
+    assert_eq!(balance(&setup, &setup.payer), payer_before + 400);
+    assert_eq!(balance(&setup, &setup.contract), 0);
+}
+
+#[test]
+fn resolve_rounding_dust_goes_to_payer_and_never_creates_money() {
+    // 101 units at 3333 bps: freelancer gets 33, payer gets 68.
+    let setup = setup(&[101], 3600, 86_400);
+    let client = client(&setup);
+    client.fund();
+    client.submit_proof(&0, &hash(&setup.env, 4));
+    client.dispute(&0);
+    let payer_before = balance(&setup, &setup.payer);
+    client.resolve(&0, &3333);
+    assert_eq!(balance(&setup, &setup.freelancer), 33);
+    assert_eq!(balance(&setup, &setup.payer), payer_before + 68);
+    assert_eq!(balance(&setup, &setup.contract), 0);
+}
+
+#[test]
+fn dispute_after_window_is_too_late() {
+    let setup = setup(&[500], 3600, 86_400);
+    let client = client(&setup);
+    client.fund();
+    client.submit_proof(&0, &hash(&setup.env, 5));
+    advance(&setup.env, 3600);
+    assert_eq!(
+        client.try_dispute(&0),
+        Err(Ok(Error::ReviewWindowClosed))
+    );
+}
+
+#[test]
+fn unsubmitted_milestones_come_back_after_deadline() {
+    let setup = setup(&[300, 700], 3600, 86_400);
+    let client = client(&setup);
+    client.fund();
+    client.submit_proof(&0, &hash(&setup.env, 6));
+    client.approve(&0);
+
+    // Too early: the freelancer still has time to deliver milestone two.
+    assert_eq!(
+        client.try_reclaim_unsubmitted(),
+        Err(Ok(Error::DeadlineNotReached))
+    );
+
+    advance(&setup.env, 86_400);
+    let payer_before = balance(&setup, &setup.payer);
+    assert_eq!(client.reclaim_unsubmitted(), 700);
+    assert_eq!(balance(&setup, &setup.payer), payer_before + 700);
+    assert_eq!(balance(&setup, &setup.contract), 0);
+
+    // A second reclaim has nothing left to take.
+    assert_eq!(
+        client.try_reclaim_unsubmitted(),
+        Err(Ok(Error::WrongState))
+    );
+}
+
+#[test]
+fn submitted_work_survives_the_deadline() {
+    let setup = setup(&[500], 3600, 7200);
+    let client = client(&setup);
+    client.fund();
+    client.submit_proof(&0, &hash(&setup.env, 8));
+    advance(&setup.env, 7200);
+    // Nothing pending, so reclaim finds nothing, and the freelancer can
+    // still claim through the review window path.
+    assert_eq!(
+        client.try_reclaim_unsubmitted(),
+        Err(Ok(Error::WrongState))
+    );
+    client.claim_after_window(&0);
+    assert_eq!(balance(&setup, &setup.freelancer), 500);
+}
+
+#[test]
+fn milestones_must_be_submitted_in_order() {
+    let setup = setup(&[100, 100], 3600, 86_400);
+    let client = client(&setup);
+    client.fund();
+    assert_eq!(
+        client.try_submit_proof(&1, &hash(&setup.env, 9)),
+        Err(Ok(Error::OutOfOrder))
+    );
+}
+
+#[test]
+fn double_fund_and_double_release_are_rejected() {
+    let setup = setup(&[500], 3600, 86_400);
+    let client = client(&setup);
+    client.fund();
+    assert_eq!(client.try_fund(), Err(Ok(Error::AlreadyFunded)));
+
+    client.submit_proof(&0, &hash(&setup.env, 10));
+    client.approve(&0);
+    assert_eq!(client.try_approve(&0), Err(Ok(Error::WrongState)));
+    assert_eq!(
+        client.try_claim_after_window(&0),
+        Err(Ok(Error::WrongState))
+    );
+    assert_eq!(balance(&setup, &setup.freelancer), 500);
+}
+
+#[test]
+fn submit_before_funding_is_rejected() {
+    let setup = setup(&[500], 3600, 86_400);
+    let client = client(&setup);
+    assert_eq!(
+        client.try_submit_proof(&0, &hash(&setup.env, 11)),
+        Err(Ok(Error::NotFunded))
+    );
+}
+
+#[test]
+fn bad_index_and_bad_split_are_rejected() {
+    let setup = setup(&[500], 3600, 86_400);
+    let client = client(&setup);
+    client.fund();
+    assert_eq!(client.try_approve(&9), Err(Ok(Error::BadIndex)));
+    client.submit_proof(&0, &hash(&setup.env, 12));
+    client.dispute(&0);
+    assert_eq!(client.try_resolve(&0, &10_001), Err(Ok(Error::BadSplit)));
+}
+
+#[test]
+fn constructor_rejects_nonsense() {
+    extern crate std;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().with_mut(|ledger| ledger.timestamp = 1_000_000);
+    let payer = Address::generate(&env);
+    let freelancer = Address::generate(&env);
+    let token = Address::generate(&env);
+
+    // Same person on both sides.
+    let result = catch_unwind(AssertUnwindSafe(|| env.register(
+        TahapPay,
+        (
+            payer.clone(),
+            payer.clone(),
+            token.clone(),
+            Vec::from_array(&env, [100]),
+            3600u64,
+            2_000_000u64,
+        ),
+    )));
+    assert!(result.is_err());
+
+    // Zero amount milestone.
+    let result = catch_unwind(AssertUnwindSafe(|| env.register(
+        TahapPay,
+        (
+            payer.clone(),
+            freelancer.clone(),
+            token.clone(),
+            Vec::from_array(&env, [0]),
+            3600u64,
+            2_000_000u64,
+        ),
+    )));
+    assert!(result.is_err());
+
+    // Review window below the floor.
+    let result = catch_unwind(AssertUnwindSafe(|| env.register(
+        TahapPay,
+        (
+            payer.clone(),
+            freelancer.clone(),
+            token.clone(),
+            Vec::from_array(&env, [100]),
+            10u64,
+            2_000_000u64,
+        ),
+    )));
+    assert!(result.is_err());
+
+    // Deadline already passed.
+    let result = catch_unwind(AssertUnwindSafe(|| env.register(
+        TahapPay,
+        (
+            payer,
+            freelancer,
+            token,
+            Vec::from_array(&env, [100]),
+            3600u64,
+            999_999u64,
+        ),
+    )));
+    assert!(result.is_err());
+}
