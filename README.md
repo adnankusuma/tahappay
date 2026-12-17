@@ -48,11 +48,11 @@ or any Stellar asset the two sides already use.
 cargo test
 ```
 
-Sixteen tests cover the happy path, the silent-payer claim at the exact
+Seventeen tests cover the happy path, the silent-payer claim at the exact
 second the window ends, disputes, split rounding (dust goes to the
 payer and the two payouts always add up to the milestone), reclaiming
 unsubmitted milestones, out-of-order submissions, double funding,
-double release, constructor validation, submission and funding at
+double release, constructor validation including degenerate addresses, submission and funding at
 or after the deadline, a zero proof hash, a disputed split on a
 near-maximum amount, and every mutating call failing without the
 right signature.
@@ -75,14 +75,14 @@ node scripts/demo.mjs
 
 A run from 18 December 2026, if you would rather inspect than deploy:
 
-- Contract: `CB5LG6OA2YA7NLXNHFWIV5UUDLT3TUD2D7KDTXBRWXTP6KP4EP6OEXWE`
-- Deploy: `99af32005f156f46ae3653bc27cdb29234416ba7978c373e8a11d107f802020a`
-- Fund: `2eb89b2d732fdc92f27d68dd0f032796a4eca6fab6bf81f414ec9000808640f4`
-- Submit milestone 1: `a12e5d913cad891f29d90c342668ac0f4fc7523d94730db5238228089092928a`
-- Approve milestone 1: `b20ab1df12148868bddde0d8128460f9abe058d8c7a64de17bdf5ab82b2bcd25`
-- Submit milestone 2: `ecbf5175b1336a74f029bbbb6041c33f77533847d81e99b08639b7b739b5d0ea`
-- Dispute milestone 2: `9b8e7d841fcad9b82579850bb6cc0c592649f3c7d8284b71753da393b0f8ca21`
-- Resolve 60/40: `b3f8a49e9d323391ba8764f36564a45cd9ad65815a1850eef3925ef2934ba238`
+- Contract: `CBC34P2N63FQE666YLTTAK66DRQ6TM7MOPFHU5KWVJTITMUZU4QUTRGV`
+- Deploy: `dbe030efc8e9b00f9413ad21431c41004209094db96ec2051d8f91b13d71b6f0`
+- Fund: `06a2f2f0ffb8c9d41d20df63a9fbf018b542d0b58905fb8ad77d0a88b4364e1e`
+- Submit milestone 1: `fcdbc493b34b6720e45a09fc373ead0082ab3c48cdfa7afa5995ae0de06aed58`
+- Approve milestone 1: `67698d89be05baacdb2242b5289c638618423ef30482c62ee38401917d2e5435`
+- Submit milestone 2: `3e188a1adfaa5fe50a2c7aa513a335ff80d5ae25d0f6f73f73f2befc15a62388`
+- Dispute milestone 2: `65c8f32977a18f2c78ce4bd2b9b03f90da2d3ec76632960718842a4114b38c19`
+- Resolve 60/40: `030df0ee7bd7007145464cf8c38ed2c67e2f87937de6866c120e725f58d0cdf9`
 
 Milestone 1 ended Released, milestone 2 ended Resolved, and the
 contract balance went back to zero.

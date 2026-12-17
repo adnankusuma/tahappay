@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'unsafe-inline'; connect-src https://soroban-testnet.stellar.org; base-uri 'none'; form-action 'none'">
 <title>TahapPay — milestone escrow on Stellar</title>
 <style>
   :root {
@@ -103,7 +104,7 @@
   <div class="lookup">
     <label for="contract-id">Contract id (testnet)</label>
     <div class="row">
-      <input id="contract-id" placeholder="C..." value="CB5LG6OA2YA7NLXNHFWIV5UUDLT3TUD2D7KDTXBRWXTP6KP4EP6OEXWE" autocomplete="off" spellcheck="false">
+      <input id="contract-id" placeholder="C..." value="CBC34P2N63FQE666YLTTAK66DRQ6TM7MOPFHU5KWVJTITMUZU4QUTRGV" autocomplete="off" spellcheck="false">
       <button id="lookup-button" type="button">Read job</button>
     </div>
     <div id="result" aria-live="polite"></div>

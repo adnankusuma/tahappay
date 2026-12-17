@@ -46,6 +46,7 @@ pub enum Error {
     BadSplit = 14,
     DeadlinePassed = 15,
     ZeroProof = 16,
+    DegenerateAddress = 17,
 }
 
 #[contracttype]
@@ -108,6 +109,18 @@ impl TahapPay {
         if payer == freelancer {
             return Err(Error::SameParty);
         }
+        // Degenerate setups lock money or let the contract authorize
+        // itself through a token callback: the token must be its own
+        // contract, and neither party may be this contract.
+        let contract = env.current_contract_address();
+        if token == payer
+            || token == freelancer
+            || token == contract
+            || payer == contract
+            || freelancer == contract
+        {
+            return Err(Error::DegenerateAddress);
+        }
         if amounts.is_empty() {
             return Err(Error::BadAmount);
         }
@@ -147,6 +160,9 @@ impl TahapPay {
             milestones,
         };
         env.storage().instance().set(&DataKey::Job, &job);
+        // Same TTL bump as every later save, so a job left unfunded
+        // for a while does not archive sooner than the README says.
+        env.storage().instance().extend_ttl(500_000, 2_000_000);
         env.events()
             .publish((symbol_short!("created"),), job.total);
         Ok(())
@@ -172,7 +188,11 @@ impl TahapPay {
         client.transfer(&job.payer, &contract, &job.total);
         // A fee-on-transfer or rebasing token must not leave the escrow
         // short of the amount the milestones promise to pay out.
-        if client.balance(&contract) - before != job.total {
+        let received = client
+            .balance(&contract)
+            .checked_sub(before)
+            .ok_or(Error::BadAmount)?;
+        if received != job.total {
             return Err(Error::BadAmount);
         }
         env.events().publish((symbol_short!("funded"),), job.total);

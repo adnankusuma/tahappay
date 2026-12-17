@@ -396,3 +396,41 @@ fn calls_without_the_right_signature_fail() {
     assert!(client.try_submit_proof(&0, &hash(&setup.env, 25)).is_err());
     assert_eq!(balance(&setup, &setup.contract), 500);
 }
+
+
+#[test]
+fn constructor_rejects_degenerate_addresses() {
+    extern crate std;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    // Token equal to the payer, then token equal to the freelancer.
+    for token_is_payer in [true, false] {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().with_mut(|ledger| ledger.timestamp = 1_000_000);
+        let payer = Address::generate(&env);
+        let freelancer = Address::generate(&env);
+        let bad_token = if token_is_payer {
+            payer.clone()
+        } else {
+            freelancer.clone()
+        };
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            env.register(
+                TahapPay,
+                (
+                    payer,
+                    freelancer,
+                    bad_token,
+                    Vec::from_array(&env, [100]),
+                    3600u64,
+                    2_000_000u64,
+                ),
+            )
+        }));
+        assert!(result.is_err());
+    }
+
+    // A normal distinct setup still registers fine.
+    let setup = setup(&[100], 3600, 86_400);
+    assert_eq!(client(&setup).get_job().total, 100);
+}

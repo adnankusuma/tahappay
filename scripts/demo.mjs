@@ -46,7 +46,53 @@ async function fundFromFriendbot(keypair) {
   if (!res.ok) throw new Error(`friendbot failed for ${keypair.publicKey()}`);
 }
 
+// The exact contract call this script asked for, taken from the
+// transaction before the RPC prepares it. Authorization entries are
+// only signed when their root invocation matches this call exactly,
+// so a hostile RPC cannot slip a different transfer in for signing.
+function expectedCall(tx) {
+  const op = tx.operations[0];
+  if (!op || op.type !== "invokeHostFunction") return null;
+  const fn = op.func;
+  if (fn.type !== "hostFunctionTypeInvokeContract") return null;
+  const call = fn.invokeContract;
+  return {
+    contract: Address.fromScAddress(call.contractAddress).toString(),
+    method: call.functionName.toString(),
+    args: call.args.map((arg) => arg.toXdr("base64")),
+  };
+}
+
+function checkAuthEntry(entry, expected) {
+  if (!expected) {
+    throw new Error("refusing to sign auth entry: no expected call");
+  }
+  const { invocation } = inspectAuthEntry(entry);
+  const root = invocation.function;
+  if (root.type !== "sorobanAuthorizedFunctionTypeContractFn") {
+    throw new Error("refusing to sign auth entry: root is not a contract call");
+  }
+  const call = root.contractFn;
+  const contract = Address.fromScAddress(call.contractAddress).toString();
+  const args = call.args.map((arg) => arg.toXdr("base64"));
+  if (
+    contract !== expected.contract ||
+    call.functionName.toString() !== expected.method ||
+    args.length !== expected.args.length ||
+    args.some((arg, i) => arg !== expected.args[i])
+  ) {
+    throw new Error(
+      `refusing to sign auth entry for ${contract}.${call.functionName}, ` +
+        `expected ${expected.contract}.${expected.method} with the same arguments`,
+    );
+  }
+  if (invocation.subInvocations.length > 0) {
+    throw new Error("refusing to sign auth entry with sub-invocations");
+  }
+}
+
 async function send(tx, signers) {
+  const expected = expectedCall(tx);
   const prepared = await server.prepareTransaction(tx);
   // Sign any authorization entries that belong to our extra signers.
   // The source account's own invocation needs no separate entry.
@@ -59,6 +105,7 @@ async function send(tx, signers) {
       if (!address) continue;
       const signer = signers.find((kp) => kp.publicKey() === address);
       if (signer) {
+        checkAuthEntry(entry, expected);
         op.auth[i] = await authorizeEntry(
           entry,
           signer,
