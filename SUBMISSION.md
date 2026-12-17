@@ -31,7 +31,7 @@ with no server and no indexer.
 ## It runs
 
 Testnet contract:
-CB5VNFNLX5DAAQSXD5WKFXWARBQHCY7LBMNTI3OEMH6Y7S7ZERDDCQQC
+CB5LG6OA2YA7NLXNHFWIV5UUDLT3TUD2D7KDTXBRWXTP6KP4EP6OEXWE
 
 That job funded 10 XLM across two milestones. The first was submitted
 and approved. The second was submitted, disputed, and settled 60/40
@@ -45,7 +45,7 @@ that reads any job straight from Soroban RPC.
 
 ## Testing
 
-Twelve contract tests, all passing. They cover the happy path, the
+Sixteen contract tests, all passing. They cover the happy path, the
 silent-payer claim at the exact second the window ends, a dispute
 freezing both sides out, split rounding where the dust goes to the
 payer and the payouts always add up, reclaiming unsubmitted

@@ -23,7 +23,7 @@ use soroban_sdk::{
 };
 
 const MAX_MILESTONES: u32 = 10;
-const MIN_REVIEW_WINDOW: u64 = 60; // one minute, handy for demos and tests
+const MIN_REVIEW_WINDOW: u64 = 3600; // one hour floor, silence pays so shorter is unsafe
 const MAX_REVIEW_WINDOW: u64 = 30 * 24 * 60 * 60; // thirty days
 
 #[contracterror]
@@ -44,6 +44,8 @@ pub enum Error {
     DeadlineNotReached = 12,
     OutOfOrder = 13,
     BadSplit = 14,
+    DeadlinePassed = 15,
+    ZeroProof = 16,
 }
 
 #[contracttype]
@@ -157,12 +159,22 @@ impl TahapPay {
         if job.funded {
             return Err(Error::AlreadyFunded);
         }
+        if env.ledger().timestamp() >= job.deadline {
+            return Err(Error::DeadlinePassed);
+        }
         job.payer.require_auth();
         job.funded = true;
         Self::save(&env, &job);
 
         let client = token::Client::new(&env, &job.token);
-        client.transfer(&job.payer, &env.current_contract_address(), &job.total);
+        let contract = env.current_contract_address();
+        let before = client.balance(&contract);
+        client.transfer(&job.payer, &contract, &job.total);
+        // A fee-on-transfer or rebasing token must not leave the escrow
+        // short of the amount the milestones promise to pay out.
+        if client.balance(&contract) - before != job.total {
+            return Err(Error::BadAmount);
+        }
         env.events().publish((symbol_short!("funded"),), job.total);
         Ok(())
     }
@@ -174,6 +186,12 @@ impl TahapPay {
         let mut job = Self::load(&env);
         if !job.funded {
             return Err(Error::NotFunded);
+        }
+        if env.ledger().timestamp() >= job.deadline {
+            return Err(Error::DeadlinePassed);
+        }
+        if proof_hash == BytesN::from_array(&env, &[0u8; 32]) {
+            return Err(Error::ZeroProof);
         }
         job.freelancer.require_auth();
 
@@ -283,10 +301,10 @@ impl TahapPay {
             return Err(Error::WrongState);
         }
         let amount = milestone.amount;
-        let freelancer_share = amount
-            .checked_mul(freelancer_bps as i128)
-            .ok_or(Error::BadAmount)?
-            / 10_000;
+        // Split before multiplying so a very large milestone cannot
+        // overflow and lock a disputed payout forever.
+        let bps = freelancer_bps as i128;
+        let freelancer_share = (amount / 10_000) * bps + ((amount % 10_000) * bps) / 10_000;
         let payer_share = amount - freelancer_share;
 
         milestone.state = MilestoneState::Resolved;
@@ -356,7 +374,7 @@ impl TahapPay {
         // bump is generous because a job can sit in dispute for weeks.
         env.storage()
             .instance()
-            .extend_ttl(100_000, 1_000_000);
+            .extend_ttl(500_000, 2_000_000);
     }
 
     fn milestone(job: &Job, index: u32) -> Result<Milestone, Error> {

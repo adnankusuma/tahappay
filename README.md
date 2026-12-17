@@ -48,11 +48,14 @@ or any Stellar asset the two sides already use.
 cargo test
 ```
 
-Twelve tests cover the happy path, the silent-payer claim at the exact
+Sixteen tests cover the happy path, the silent-payer claim at the exact
 second the window ends, disputes, split rounding (dust goes to the
 payer and the two payouts always add up to the milestone), reclaiming
 unsubmitted milestones, out-of-order submissions, double funding,
-double release, and constructor validation.
+double release, constructor validation, submission and funding at
+or after the deadline, a zero proof hash, a disputed split on a
+near-maximum amount, and every mutating call failing without the
+right signature.
 
 ## Run it on testnet
 
@@ -72,14 +75,14 @@ node scripts/demo.mjs
 
 A run from 18 December 2026, if you would rather inspect than deploy:
 
-- Contract: `CB5VNFNLX5DAAQSXD5WKFXWARBQHCY7LBMNTI3OEMH6Y7S7ZERDDCQQC`
-- Deploy: `ee9a3a5a0295eb58a7f652e77a632d398ad9c320b3e692262fbab5f36427dc86`
-- Fund: `7b09ea008a1d92ec8c9d5410a1e7dca8c09d3fa1dd8868ab346fe121ba589e0c`
-- Submit milestone 1: `4cf965907a7ad44b74b19407c387d06d1ec046d534cf528208d7db945ce67a8f`
-- Approve milestone 1: `14bffc4cbc2fcc3423ddcf17d3259c95b8442a5c1b27c05a601a7e395daee0ef`
-- Submit milestone 2: `4638f07fc529240ef7dfbb09b71f8ce87004a4f8fb2a22ac04c04e9edeab9ba5`
-- Dispute milestone 2: `b6d2ba2d53d1e40e8594aed199d6298a65f3bd113a8a890c7d04546af8b10877`
-- Resolve 60/40: `cf139a9a48935496df9f1de1c3386977cd293168d41a72f2bff3144409364332`
+- Contract: `CB5LG6OA2YA7NLXNHFWIV5UUDLT3TUD2D7KDTXBRWXTP6KP4EP6OEXWE`
+- Deploy: `99af32005f156f46ae3653bc27cdb29234416ba7978c373e8a11d107f802020a`
+- Fund: `2eb89b2d732fdc92f27d68dd0f032796a4eca6fab6bf81f414ec9000808640f4`
+- Submit milestone 1: `a12e5d913cad891f29d90c342668ac0f4fc7523d94730db5238228089092928a`
+- Approve milestone 1: `b20ab1df12148868bddde0d8128460f9abe058d8c7a64de17bdf5ab82b2bcd25`
+- Submit milestone 2: `ecbf5175b1336a74f029bbbb6041c33f77533847d81e99b08639b7b739b5d0ea`
+- Dispute milestone 2: `9b8e7d841fcad9b82579850bb6cc0c592649f3c7d8284b71753da393b0f8ca21`
+- Resolve 60/40: `b3f8a49e9d323391ba8764f36564a45cd9ad65815a1850eef3925ef2934ba238`
 
 Milestone 1 ended Released, milestone 2 ended Resolved, and the
 contract balance went back to zero.
@@ -119,6 +122,16 @@ python3 -m http.server --directory web 8000
 - The proof hash proves a specific file existed at a specific time.
   It does not prove the work is good. That judgement is what the
   review window is for.
+- The token is assumed to be a standard Stellar asset. Funding
+  checks the contract actually received the full amount, so a
+  fee-on-transfer token is rejected instead of leaving the escrow
+  short. A classic asset still needs the freelancer to hold a
+  trustline before payouts can land.
+- The review window has a one hour floor because silence pays.
+  Pick a window you would be happy to be paid by default under.
+- Contract storage is extended on every change, but a dispute left
+  untouched for months can still archive and need a restore before
+  calls work again. The money is not lost, it is just asleep.
 - One contract per job. Deployment is cheap on Stellar, and it keeps
   every job's money and history isolated from every other job.
 

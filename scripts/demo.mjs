@@ -7,6 +7,11 @@
 //
 // Build the contract first (stellar contract build), then:
 //   node scripts/demo.mjs
+//
+// Testnet only. The keys are throwaway friendbot accounts and the
+// script signs authorization entries the RPC returns for those keys.
+// Do not copy that signing pattern to mainnet, and only point
+// RPC_URL at a server you trust.
 
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";

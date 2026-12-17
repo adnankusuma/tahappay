@@ -103,7 +103,7 @@
   <div class="lookup">
     <label for="contract-id">Contract id (testnet)</label>
     <div class="row">
-      <input id="contract-id" placeholder="C..." value="CB5VNFNLX5DAAQSXD5WKFXWARBQHCY7LBMNTI3OEMH6Y7S7ZERDDCQQC" autocomplete="off" spellcheck="false">
+      <input id="contract-id" placeholder="C..." value="CB5LG6OA2YA7NLXNHFWIV5UUDLT3TUD2D7KDTXBRWXTP6KP4EP6OEXWE" autocomplete="off" spellcheck="false">
       <button id="lookup-button" type="button">Read job</button>
     </div>
     <div id="result" aria-live="polite"></div>
@@ -152,47 +152,78 @@
       ? [...bytes]
       : Object.values(bytes);
     const hex = list.map((b) => b.toString(16).padStart(2, "0")).join("");
-    return /^0+$/.test(hex) ? "—" : hex.slice(0, 16) + "…";
+    return /^0+$/.test(hex) ? "\u2014" : hex.slice(0, 16) + "\u2026";
+  }
+
+  // Amounts are shown in the token base units exactly as stored.
+  // The page does not guess a symbol or decimal count for the token,
+  // and BigInt keeps very large amounts exact.
+  function units(value) {
+    return BigInt(value).toLocaleString("en-US") + " base units";
+  }
+
+  function el(tag, text, className) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    node.textContent = text;
+    return node;
   }
 
   function render(job) {
-    const rows = job.milestones.map((m, i) => {
-      const state = STATE_NAMES[m.state] ?? String(m.state);
-      const submitted = m.submitted_at > 0
-        ? new Date(Number(m.submitted_at) * 1000).toLocaleString()
-        : "—";
-      return `<tr>
-        <td>${i + 1}</td>
-        <td>${(Number(m.amount) / 10_000_000).toLocaleString()} XLM</td>
-        <td class="state ${state.toLowerCase()}">${state}</td>
-        <td class="mono">${shortHash(m.proof_hash)}</td>
-        <td>${submitted}</td>
-      </tr>`;
-    }).join("");
+    result.replaceChildren();
+    const summary = document.createElement("p");
+    summary.append(
+      "Payer ", el("span", String(job.payer), "mono"),
+      document.createElement("br"),
+      "Freelancer ", el("span", String(job.freelancer), "mono"),
+      document.createElement("br"),
+      "Token ", el("span", String(job.token), "mono"),
+      document.createElement("br"),
+      "Total " + units(job.total) + " \u00b7 " +
+        (job.funded ? "funded" : "not funded yet") +
+        " \u00b7 review window " + (Number(job.review_window) / 3600) + " h" +
+        " \u00b7 deadline " + new Date(Number(job.deadline) * 1000).toLocaleString(),
+    );
+    result.append(summary);
 
-    result.innerHTML = `
-      <p>
-        Payer <span class="mono">${job.payer}</span><br>
-        Freelancer <span class="mono">${job.freelancer}</span><br>
-        Total ${(Number(job.total) / 10_000_000).toLocaleString()} XLM ·
-        ${job.funded ? "funded" : "not funded yet"} ·
-        review window ${Number(job.review_window) / 3600} h ·
-        deadline ${new Date(Number(job.deadline) * 1000).toLocaleString()}
-      </p>
-      <table>
-        <thead><tr><th>#</th><th>Amount</th><th>State</th><th>Proof hash</th><th>Submitted</th></tr></thead>
-        <tbody>${rows}</tbody>
-      </table>`;
+    const table = document.createElement("table");
+    const head = document.createElement("thead");
+    const headRow = document.createElement("tr");
+    for (const label of ["#", "Amount", "State", "Proof hash", "Submitted"]) {
+      headRow.append(el("th", label));
+    }
+    head.append(headRow);
+    const body = document.createElement("tbody");
+    job.milestones.forEach((m, i) => {
+      const state = STATE_NAMES[m.state] ?? "Unknown";
+      const row = document.createElement("tr");
+      row.append(
+        el("td", String(i + 1)),
+        el("td", units(m.amount)),
+        el("td", state, "state " + state.toLowerCase()),
+        el("td", shortHash(m.proof_hash), "mono"),
+        el("td", m.submitted_at > 0
+          ? new Date(Number(m.submitted_at) * 1000).toLocaleString()
+          : "\u2014"),
+      );
+      body.append(row);
+    });
+    table.append(head, body);
+    result.append(table);
+  }
+
+  function showError(text) {
+    result.replaceChildren(el("p", text, "error"));
   }
 
   async function lookup() {
     const contractId = input.value.trim();
     if (!/^C[A-Z2-7]{55}$/.test(contractId)) {
-      result.innerHTML = `<p class="error">That does not look like a contract id. It should start with C and be 56 characters.</p>`;
+      showError("That does not look like a contract id. It should start with C and be 56 characters.");
       return;
     }
     button.disabled = true;
-    result.innerHTML = "<p>Reading from testnet…</p>";
+    result.replaceChildren(el("p", "Reading from testnet\u2026"));
     try {
       const server = new rpc.Server(RPC_URL);
       const contract = new Contract(contractId);
@@ -209,7 +240,7 @@
       }
       render(scValToNative(sim.result.retval));
     } catch (err) {
-      result.innerHTML = `<p class="error">Could not read that job: ${err.message}</p>`;
+      showError("Could not read that job: " + String(err && err.message ? err.message : err));
     } finally {
       button.disabled = false;
     }

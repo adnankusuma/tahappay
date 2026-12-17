@@ -23,7 +23,8 @@ fn setup(amounts: &[i128], review_window: u64, deadline_offset: u64) -> Setup {
     let token = env
         .register_stellar_asset_contract_v2(token_admin.clone())
         .address();
-    token::StellarAssetClient::new(&env, &token).mint(&payer, &10_000_000);
+    let mint_amount = amounts.iter().sum::<i128>().max(10_000_000);
+    token::StellarAssetClient::new(&env, &token).mint(&payer, &mint_amount);
 
     let mut amounts_vec = Vec::new(&env);
     for amount in amounts {
@@ -312,4 +313,86 @@ fn constructor_rejects_nonsense() {
         ),
     )));
     assert!(result.is_err());
+}
+
+#[test]
+fn submit_and_fund_at_or_after_deadline_are_rejected() {
+    // One second before the deadline a submission still works.
+    let setup1 = setup(&[500], 3600, 7200);
+    let client1 = client(&setup1);
+    client1.fund();
+    advance(&setup1.env, 7199);
+    client1.submit_proof(&0, &hash(&setup1.env, 21));
+
+    // At the deadline, and after it, a late submission cannot defeat
+    // the payer reclaim.
+    let setup2 = setup(&[500], 3600, 7200);
+    let client2 = client(&setup2);
+    client2.fund();
+    advance(&setup2.env, 7200);
+    assert_eq!(
+        client2.try_submit_proof(&0, &hash(&setup2.env, 22)),
+        Err(Ok(Error::DeadlinePassed))
+    );
+    advance(&setup2.env, 1);
+    assert_eq!(
+        client2.try_submit_proof(&0, &hash(&setup2.env, 22)),
+        Err(Ok(Error::DeadlinePassed))
+    );
+    let payer_before = balance(&setup2, &setup2.payer);
+    assert_eq!(client2.reclaim_unsubmitted(), 500);
+    assert_eq!(balance(&setup2, &setup2.payer), payer_before + 500);
+
+    // Funding a job whose deadline already passed is rejected too.
+    let setup3 = setup(&[500], 3600, 7200);
+    let client3 = client(&setup3);
+    advance(&setup3.env, 7200);
+    assert_eq!(client3.try_fund(), Err(Ok(Error::DeadlinePassed)));
+}
+
+#[test]
+fn zero_proof_hash_is_rejected() {
+    let setup = setup(&[500], 3600, 86_400);
+    let client = client(&setup);
+    client.fund();
+    assert_eq!(
+        client.try_submit_proof(&0, &hash(&setup.env, 0)),
+        Err(Ok(Error::ZeroProof))
+    );
+    assert_eq!(
+        client.get_job().milestones.get_unchecked(0).state,
+        MilestoneState::Pending
+    );
+}
+
+#[test]
+fn resolve_huge_amount_does_not_overflow() {
+    let amount = i128::MAX / 2;
+    let setup = setup(&[amount], 3600, 86_400);
+    let client = client(&setup);
+    client.fund();
+    client.submit_proof(&0, &hash(&setup.env, 23));
+    client.dispute(&0);
+    client.resolve(&0, &6000);
+    let expected = (amount / 10_000) * 6000 + ((amount % 10_000) * 6000) / 10_000;
+    assert_eq!(balance(&setup, &setup.freelancer), expected);
+    assert_eq!(balance(&setup, &setup.contract), 0);
+}
+
+#[test]
+fn calls_without_the_right_signature_fail() {
+    let setup = setup(&[500], 3600, 86_400);
+    let client = client(&setup);
+    client.fund();
+    client.submit_proof(&0, &hash(&setup.env, 24));
+    // Drop every mocked authorization. Each mutating call must now
+    // fail instead of moving money or state.
+    setup.env.mock_auths(&[]);
+    assert!(client.try_approve(&0).is_err());
+    assert!(client.try_dispute(&0).is_err());
+    assert!(client.try_claim_after_window(&0).is_err());
+    assert!(client.try_resolve(&0, &5000).is_err());
+    assert!(client.try_reclaim_unsubmitted().is_err());
+    assert!(client.try_submit_proof(&0, &hash(&setup.env, 25)).is_err());
+    assert_eq!(balance(&setup, &setup.contract), 500);
 }
