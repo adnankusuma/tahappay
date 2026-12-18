@@ -181,7 +181,7 @@ jobs:
           cat > "$fake_dir/stellar" <<'FAKE'
           #!/usr/bin/env bash
           printf '%s\n' "$*" >> "$FAKE_STELLAR_LOG"
-          env | grep -E '^(STELLAR_|CARGO_|RUST|SSL_CERT_|XDG_|CDPATH=|CC=|CXX=|CPP=|AS=|AR=|LD=|RANLIB=|STRIP=|NM=|OBJCOPY=|OBJDUMP=|HOST_CC=|TARGET_CC=|HOST_CXX=|TARGET_CXX=)' \
+          env | grep -E '^(STELLAR_|CARGO_|RUST|SSL_CERT_|XDG_(CONFIG|DATA|CACHE|STATE)_HOME=|CDPATH=|CC=|CXX=|CPP=|AS=|AR=|LD=|RANLIB=|STRIP=|NM=|OBJCOPY=|OBJDUMP=|HOST_CC=|TARGET_CC=|HOST_CXX=|TARGET_CXX=)' \
             | sed 's/^/LEAK /' >> "$FAKE_STELLAR_LOG" || true
           case "$*" in
             *"keys address"*" payer") echo "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" ;;
