@@ -19,6 +19,15 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+      # Rustup reads an extensionless rust-toolchain file ahead
+      # of rust-toolchain.toml, so one sitting in the repo root
+      # could swap the compiler under the tests while the pinned
+      # file still read correctly. Refuse any such entry, file
+      # or link, before the toolchain is installed or cargo runs.
+      - name: Checkout carries no extensionless toolchain file
+        run: |
+          test ! -e rust-toolchain
+          test ! -L rust-toolchain
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.100.1
@@ -42,7 +51,10 @@ jobs:
   # Verification runs in its own job on a fresh checkout. It never
   # runs the pull request test code first, so nothing a test does
   # to the working tree can make the checks below pass on files
-  # that differ from what was pushed.
+  # that differ from what was pushed. The contract build in this
+  # job does run code from the checkout, build scripts included,
+  # so the guard exercises that judge the demos run in the guards
+  # job below, on a fresh runner that never runs build code.
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -52,13 +64,18 @@ jobs:
           persist-credentials: false
       # Nothing in the checkout may redirect the build before it
       # starts: a cargo config can name a rustc wrapper, a .env
-      # can redirect the Stellar CLI, and a path key in the
-      # toolchain file can point rustup at a planted toolchain.
+      # can redirect the Stellar CLI, a path key in the
+      # toolchain file can point rustup at a planted toolchain,
+      # and an extensionless rust-toolchain file, which rustup
+      # reads ahead of rust-toolchain.toml, could swap the
+      # compiler while the pinned file still read correctly.
       - name: Checkout carries no build redirect files
         run: |
           test ! -e .cargo/config
           test ! -e .cargo/config.toml
           test ! -e .env
+          test ! -e rust-toolchain
+          test ! -L rust-toolchain
           if grep -Eq '^[[:space:]]*path[[:space:]]*=' rust-toolchain.toml; then
             echo "rust-toolchain.toml carries a path key" >&2
             exit 1
@@ -106,6 +123,19 @@ jobs:
       # the locked SDK version, not a copy that drifted.
       - name: Vendored SDK matches the locked package
         run: cmp web/vendor/stellar-sdk.min.js node_modules/@stellar/stellar-sdk/dist/stellar-sdk.min.js
+      # The bundle hash published in the README must be the hash
+      # of the vendored file itself, the same shape of check as
+      # the wasm hash copies below: agreement with the installed
+      # package alone would let the published hash drift away
+      # from both copies together.
+      - name: Vendored bundle hash copy agrees
+        run: |
+          readme=$(sed -n 's/^`\([0-9a-f]\{64\}\)`,$/\1/p' README.md)
+          bundle=$(sha256sum web/vendor/stellar-sdk.min.js | cut -d' ' -f1)
+          echo "README: $readme"
+          echo "bundle: $bundle"
+          test -n "$readme"
+          test "$readme" = "$bundle"
       - run: node --check scripts/demo.mjs
       - run: node --check web/app.js
       - run: node --check web/boot.js
@@ -195,12 +225,13 @@ jobs:
           test "$built" = "$pinned"
       # The build just ran code from the checkout, build scripts
       # included, and node_modules is not tracked, so a build
-      # script could have patched the installed SDK that the
-      # guard exercises below run against. Reinstall from the
-      # lockfile and compare the vendored bundle again, so those
-      # exercises run on the locked package. The built wasm is
-      # stashed outside the tree first and put back after, since
-      # later steps copy it.
+      # script could have patched the installed SDK. The guard
+      # exercises no longer run in this job, but reinstalling
+      # from the lockfile and comparing the vendored bundle
+      # again keeps the locked package proven after the build as
+      # well as before it. The built wasm is stashed outside the
+      # tree first and put back after, since it is handed to
+      # the guard job below.
       - name: Reinstall the locked SDK after the build
         run: |
           cp target/wasm32v1-none/release/tahappay.wasm /tmp/tahappay-built.wasm
@@ -208,10 +239,11 @@ jobs:
           cmp web/vendor/stellar-sdk.min.js node_modules/@stellar/stellar-sdk/dist/stellar-sdk.min.js
           mkdir -p target/wasm32v1-none/release
           cp /tmp/tahappay-built.wasm target/wasm32v1-none/release/tahappay.wasm
-      # If a build script rewrote a tracked file, the guard
-      # exercises below would run on rewritten files instead of
-      # the pushed ones, so the tree must be clean first. Build
-      # output and dependencies are the only allowed leftovers.
+      # If a build script rewrote a tracked file, that is worth
+      # failing on here even though the guard exercises run on a
+      # fresh checkout in their own job: the build is only
+      # supposed to produce the wasm. Build output and
+      # dependencies are the only allowed leftovers.
       - name: Tree is clean after the build
         run: |
           # The status goes to a file and its own exit status is
@@ -231,10 +263,11 @@ jobs:
             exit 1
           fi
           # The ignored redirect files are named explicitly, the
-          # same list the pre-build step checks plus .stellar.
-          # They are gitignored, so the status above cannot see
-          # them, and a build script planting one would redirect
-          # the demo exercises below.
+          # same list the pre-build step checks plus .stellar
+          # and the extensionless toolchain file. They are
+          # gitignored, so the status above cannot see them, and
+          # a build script planting one would redirect a later
+          # build or demo run from this tree.
           test ! -e .env
           test ! -L .env
           test ! -e .cargo/config
@@ -243,11 +276,17 @@ jobs:
           test ! -L .cargo/config.toml
           test ! -e .stellar
           test ! -L .stellar
+          test ! -e rust-toolchain
+          test ! -L rust-toolchain
           # The build step above ran checkout code. It must keep
           # running with the runner file command variables
-          # removed, or build-time code could steer this and
-          # every later guard step through GITHUB_ENV or
-          # GITHUB_PATH. Deleting the removal fails here.
+          # removed and the files snapshotted before it and
+          # restored after it, or build-time code could steer
+          # this and every later step in the job through
+          # GITHUB_ENV or GITHUB_PATH. Deleting the removal or
+          # the snapshot and restore fails here; the guard job
+          # also exercises the extracted build step against a
+          # fake build that appends to all five files.
           for name in GITHUB_ENV GITHUB_PATH GITHUB_OUTPUT \
               GITHUB_STEP_SUMMARY GITHUB_STATE; do
             grep -qF -- "-u $name" .github/workflows/test.yml || {
@@ -255,7 +294,196 @@ jobs:
               exit 1
             }
           done
+          grep -qF 'runner_snapshot_' .github/workflows/test.yml
+          grep -qF 'snapshot_name=' .github/workflows/test.yml
 
+      # Hand the built wasm to the guard job as an artifact. The
+      # guard job checks it against the published hash before
+      # any exercise uses it, so a wasm swapped after the build
+      # check above, by anything the build left running in this
+      # job, fails there instead of being exercised.
+      - name: Hand the built wasm to the guard job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tahappay-wasm-${{ github.run_attempt }}
+          path: target/wasm32v1-none/release/tahappay.wasm
+          if-no-files-found: error
+          retention-days: 1
+
+  # The guard exercises run in their own job, on a fresh runner
+  # that never runs build code. The verify job build runs code
+  # from the checkout, build scripts included, and build-time
+  # code that stayed behind in that job, a background process, a
+  # patched tool on PATH, a steered environment, could bend the
+  # exercises that judge the demos if they ran after it there.
+  # None of that crosses a job boundary: this job starts from a
+  # fresh checkout, installs the locked SDK with dependency
+  # scripts ignored, and takes the built wasm as the artifact
+  # above, checked against the published hash before use.
+  guards:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      # The same redirect list the verify job checks before its
+      # build, extensionless toolchain file included, so the
+      # exercises below start from the pushed tree as it stands.
+      - name: Checkout carries no build redirect files
+        run: |
+          test ! -e .cargo/config
+          test ! -e .cargo/config.toml
+          test ! -e .env
+          test ! -e rust-toolchain
+          test ! -L rust-toolchain
+          if grep -Eq '^[[:space:]]*path[[:space:]]*=' rust-toolchain.toml; then
+            echo "rust-toolchain.toml carries a path key" >&2
+            exit 1
+          fi
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22.12.0
+      - run: npm ci --ignore-scripts
+      - name: Vendored SDK matches the locked package
+        run: cmp web/vendor/stellar-sdk.min.js node_modules/@stellar/stellar-sdk/dist/stellar-sdk.min.js
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: tahappay-wasm-${{ github.run_attempt }}
+          path: target/wasm32v1-none/release
+      # The artifact is the one thing carried over from the job
+      # that ran build code, so it is checked against the
+      # published hash here, in this job, before any exercise
+      # copies or runs against it.
+      - name: Artifact wasm matches the published hash
+        run: |
+          artifact=$(sha256sum target/wasm32v1-none/release/tahappay.wasm | cut -d' ' -f1)
+          pinned=$(sed -n 's/^Contract wasm hash: `\([0-9a-f]\{64\}\)`.*/\1/p' README.md)
+          echo "artifact: $artifact"
+          echo "pinned:   $pinned"
+          test -n "$pinned"
+          test "$artifact" = "$pinned"
+      # The verify build step snapshots the five runner file
+      # command files, runs the build with their variables
+      # removed, and restores the files before the runner reads
+      # them. That logic is exercised here, not just read: the
+      # build step script is taken out of this workflow file,
+      # its one build command is swapped for a fake build, and
+      # the result runs against the real file command files of
+      # this step. The fake build has the five paths baked into
+      # it, the way build code that found them through the
+      # parent process or the runner temp directory would, and
+      # it appends planted steering to all five, replaces the
+      # output file with a link to a victim file, and replaces
+      # the state file with a directory. A marker variable and
+      # a marker PATH entry are written before the run, so the
+      # restore has prior content to preserve, and the next
+      # step checks its own environment: the markers present,
+      # the planted steering absent.
+      - name: Runner file snapshot and restore holds against a fake build
+        run: |
+          exercise_dir=$(mktemp -d)
+          mkdir -p "$exercise_dir/planted-path" "$exercise_dir/marker-path"
+          : > "$exercise_dir/victim"
+          # The environment and PATH files are always set for a
+          # run step, and those two carry the next-step proof.
+          # Any of the other three the runner leaves unset here
+          # gets a stand-in file, so the restore is still
+          # exercised on all five paths.
+          for name in GITHUB_OUTPUT GITHUB_STEP_SUMMARY GITHUB_STATE; do
+            if [ -z "${!name:-}" ]; then
+              printf -v "$name" '%s' "$exercise_dir/$name"
+              : > "${!name}"
+              export "$name"
+            fi
+          done
+          cat > "$exercise_dir/fake-build" <<FAKE
+          #!/usr/bin/env bash
+          printf 'PLANTED_SNAPSHOT=1\n' >> "$GITHUB_ENV"
+          printf '%s\n' "$exercise_dir/planted-path" >> "$GITHUB_PATH"
+          printf 'planted output\n' >> "$GITHUB_OUTPUT"
+          printf 'planted summary\n' >> "$GITHUB_STEP_SUMMARY"
+          printf 'planted state\n' >> "$GITHUB_STATE"
+          rm -f "$GITHUB_OUTPUT"
+          ln -s "$exercise_dir/victim" "$GITHUB_OUTPUT"
+          rm -rf "$GITHUB_STATE"
+          mkdir "$GITHUB_STATE"
+          FAKE
+          chmod +x "$exercise_dir/fake-build"
+          python3 - "$exercise_dir/build-step.sh" \
+              "$exercise_dir/fake-build" <<'PY'
+          import sys
+          lines = open(".github/workflows/test.yml").read().splitlines()
+          start = next(i for i, line in enumerate(lines)
+                       if "Built wasm matches the published hash" in line)
+          run_at = next(i for i in range(start, len(lines))
+                        if lines[i].strip() == "run: |")
+          body = []
+          for line in lines[run_at + 1:]:
+              if line.strip() and not line.startswith("          "):
+                  break
+              body.append(line[10:] if line.startswith("          ") else line)
+          script = "\n".join(body) + "\n"
+          for marker in ("runner_snapshot_", "snapshot_name=",
+                         "-u GITHUB_ENV", "-u GITHUB_PATH",
+                         "-u GITHUB_OUTPUT", "-u GITHUB_STEP_SUMMARY",
+                         "-u GITHUB_STATE"):
+              if marker not in script:
+                  print("build step lost marker", marker, file=sys.stderr)
+                  sys.exit(1)
+          needle = "/tmp/stellar contract build --locked"
+          if script.count(needle) != 1:
+              print("build command not found exactly once", file=sys.stderr)
+              sys.exit(1)
+          script = script.replace(needle, sys.argv[2])
+          open(sys.argv[1], "w").write(script)
+          PY
+          printf 'SNAPSHOT_MARKER=present\n' >> "$GITHUB_ENV"
+          printf '%s\n' "$exercise_dir/marker-path" >> "$GITHUB_PATH"
+          bash "$exercise_dir/build-step.sh"
+          test ! -s "$exercise_dir/victim"
+          test -f "$GITHUB_OUTPUT"
+          test ! -L "$GITHUB_OUTPUT"
+          test -f "$GITHUB_STATE"
+          test ! -d "$GITHUB_STATE"
+          if grep -q planted "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY" \
+              "$GITHUB_STATE"; then
+            echo "planted file command text survived the restore" >&2
+            exit 1
+          fi
+          grep -q '^SNAPSHOT_MARKER=present$' "$GITHUB_ENV"
+          if grep -q PLANTED_SNAPSHOT "$GITHUB_ENV"; then
+            echo "planted variable survived the restore" >&2
+            exit 1
+          fi
+          grep -qF "$exercise_dir/marker-path" "$GITHUB_PATH"
+          if grep -qF planted-path "$GITHUB_PATH"; then
+            echo "planted PATH entry survived the restore" >&2
+            exit 1
+          fi
+          printf '%s' "$exercise_dir" > "$RUNNER_TEMP/snapshot-exercise-dir"
+          echo "snapshot and restore held against the fake build"
+      - name: Next step environment carries no planted steering
+        run: |
+          test "${SNAPSHOT_MARKER:-}" = present
+          test -z "${PLANTED_SNAPSHOT:-}"
+          exercise_dir=$(cat "$RUNNER_TEMP/snapshot-exercise-dir")
+          case ":$PATH:" in
+            *":$exercise_dir/marker-path:"*) ;;
+            *)
+              echo "snapshot marker path missing from PATH" >&2
+              exit 1
+              ;;
+          esac
+          case ":$PATH:" in
+            *planted-path*)
+              echo "planted path reached PATH" >&2
+              exit 1
+              ;;
+          esac
+          rm -rf "$exercise_dir"
+          echo "next step environment is clean of the planted steering"
       # The recorded demo contract id is copied into the README,
       # the submission text, and the web page prefill. All three
       # copies must name the same contract, and that contract is
@@ -268,7 +496,7 @@ jobs:
           readme=$(sed -n 's/^- Contract: `\([A-Z2-7]\{56\}\)`.*/\1/p' README.md)
           submission=$(sed -n 's/^\([A-Z2-7]\{56\}\)$/\1/p' SUBMISSION.md)
           web=$(sed -n 's/.*value="\([A-Z2-7]\{56\}\)".*/\1/p' web/index.html)
-          pinned=CDS5CJGVWME4ZHM2YNIKSPJ5W3VZWJLUHUXAVBXUL45IXYTITCCXK33Q
+          pinned=CDMMRJQ2UPKL2MWJJKBS24A4VDJ6GRZ3NPSDSTF6NFFNEDLZIHSUTJU6
           echo "README:        $readme"
           echo "SUBMISSION.md: $submission"
           echo "web prefill:   $web"
@@ -653,7 +881,7 @@ jobs:
                 ? [entry("note", xdr.ScVal.scvString(
                     "finaljob\u202a\u202b\u202c\u202d\u202e" +
                     "\u2061\u2062\u2063\u2064\u2066\u2067" +
-                    "\u2068\u2069\u115f\u1160\u3164\uffa0note"))]
+                    "\u2068\u2069\u115f\u1160\u3164\uffa0\u0600\u0605\u06dd\u070f\u0890\u0891\u08e2\u17b4\u17b5\u180b\u180d\u{110bd}\u{110cd}\u{13430}\u{1343f}\u{1bca0}\u{1bca3}\u{1d173}\u{1d182}note"))]
                 : []),
               entry("payer", new Address(payer).toScVal()),
               entry("review_window", u64(reviewWindow)),
@@ -853,7 +1081,13 @@ jobs:
                 // Headers and a first chunk, then nothing, ever.
                 // The demo cancels the body it does not read, so
                 // the run carries on; a demo that waited for the
-                // body to finish would hang here.
+                // body to finish would hang here. The close is
+                // recorded so the exercise can see the connection
+                // was dropped, not left streaming.
+                res.on("close", () => {
+                  try { writeFileSync(hitFile, "friendbot-closed"); }
+                  catch {}
+                });
                 res.writeHead(200, { "content-type": "text/plain" });
                 res.write("funding");
                 return;
@@ -900,7 +1134,7 @@ jobs:
                 res.writeHead(200, { "content-type": "application/json" });
                 res.end(JSON.stringify({
                   jsonrpc: "2.0", id: call.id,
-                  error: { code: -32600, message: "hostile \u001b[31mRED\revil\u061c\u200b\u200c\u200d\u200e\u200f\u2028\u2029\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u2066\u2067\u2068\u2069\u00ad\ufeff\u0007\u007f\u009b\u115f\u1160\u3164\uffa0\u{E0001}\u{E0020}\u{E007F}\u{FFF9}\u{FFFB}\u{206A}\u{206F}\u{180E}\u{034F}\u{FE00}\u{FE0F}\u{E0100}\u{E01EF}" },
+                  error: { code: -32600, message: "hostile \u001b[31mRED\revil\u061c\u200b\u200c\u200d\u200e\u200f\u2028\u2029\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u2066\u2067\u2068\u2069\u00ad\ufeff\u0007\u007f\u009b\u115f\u1160\u3164\uffa0\u{E0001}\u{E0020}\u{E007F}\u{FFF9}\u{FFFB}\u{206A}\u{206F}\u{180E}\u{034F}\u{FE00}\u{FE0F}\u{E0100}\u{E01EF}\u0600\u0605\u06dd\u070f\u0890\u0891\u08e2\u17b4\u17b5\u180b\u180d\u{110bd}\u{110cd}\u{13430}\u{1343f}\u{1bca0}\u{1bca3}\u{1d173}\u{1d182}" },
                 }));
                 return;
               }
@@ -1087,7 +1321,14 @@ jobs:
               '\363\240\201\277' '\357\277\271' '\357\277\273' \
               '\342\201\252' '\342\201\257' '\341\240\216' \
               '\315\217' '\357\270\200' '\357\270\217' \
-              '\363\240\204\200' '\363\240\207\257' '\177' '\302\233' '\342\200\252' '\342\200\253' '\342\200\254' '\342\200\255' '\342\201\241' '\342\201\242' '\342\201\243' '\342\201\244' '\342\201\246' '\342\201\247' '\342\201\250' '\342\201\251' '\341\205\237' '\341\205\240' '\343\205\244' '\357\276\240'; do
+              '\363\240\204\200' '\363\240\207\257' '\177' '\302\233' '\342\200\252' '\342\200\253' '\342\200\254' '\342\200\255' '\342\201\241' '\342\201\242' '\342\201\243' '\342\201\244' '\342\201\246' '\342\201\247' '\342\201\250' '\342\201\251' '\341\205\237' '\341\205\240' '\343\205\244' '\357\276\240' \
+              '\330\200' '\330\205' '\333\235' '\334\217' \
+              '\340\242\220' '\340\242\221' '\340\243\242' \
+              '\341\236\264' '\341\236\265' '\341\240\213' \
+              '\341\240\215' '\360\221\202\275' '\360\221\203\215' \
+              '\360\223\220\260' '\360\223\220\277' \
+              '\360\233\262\240' '\360\233\262\243' \
+              '\360\235\205\263' '\360\235\206\202'; do
             if printf '%s' "$out" | grep -q "$(printf "$seq")"; then
               echo "hostile error: sequence $seq reached the output" >&2; exit 1
             fi
@@ -1105,15 +1346,34 @@ jobs:
             horizon-oversized "larger than this demo will read"
           expect_stub_failure "oversized Horizon transaction body" \
             horizon-tx-oversized "larger than this demo will read"
+          # The never-ending run is held to ten seconds, less
+          # than the fifteen second abort signal on the
+          # friendbot fetch. A demo that left the body streaming
+          # instead of cancelling it would keep the process
+          # alive until that signal fired, so finishing inside
+          # ten seconds, with the stub recording the connection
+          # close, is what proves the body was discarded rather
+          # than waited out.
           echo friendbot-never-ending > "$stub_dir/mode"
-          if ! out=$(run_stub); then
-            echo "never-ending friendbot body: expected success, got:" >&2
+          rm -f "$stub_dir/hit"
+          if ! out=$(timeout 10 env -i PATH="$PATH" HOME="$HOME" \
+              RPC_URL="http://127.0.0.1:$port/rpc" \
+              node "$stub_dir/nested/demo.mjs" 2>&1); then
+            echo "never-ending friendbot body: expected success inside ten seconds, got:" >&2
             printf '%s\n' "$out" >&2; exit 1
           fi
           printf '%s\n' "$out" | grep -qF \
             "Milestone 1 Released, milestone 2 Resolved, contract balance zero." || {
             echo "never-ending friendbot body: settled line missing:" >&2
             printf '%s\n' "$out" >&2; exit 1
+          }
+          for i in $(seq 1 50); do
+            [ -s "$stub_dir/hit" ] && break
+            sleep 0.1
+          done
+          grep -qF "friendbot-closed" "$stub_dir/hit" || {
+            echo "never-ending friendbot body: stub saw no connection close" >&2
+            exit 1
           }
           echo "never-ending friendbot body: cancelled, run succeeded"
           # The final job is printed as JSON through the same
@@ -1135,7 +1395,14 @@ jobs:
               '\342\201\241' '\342\201\242' '\342\201\243' \
               '\342\201\244' '\342\201\246' '\342\201\247' \
               '\342\201\250' '\342\201\251' '\341\205\237' \
-              '\341\205\240' '\343\205\244' '\357\276\240'; do
+              '\341\205\240' '\343\205\244' '\357\276\240' \
+              '\330\200' '\330\205' '\333\235' '\334\217' \
+              '\340\242\220' '\340\242\221' '\340\243\242' \
+              '\341\236\264' '\341\236\265' '\341\240\213' \
+              '\341\240\215' '\360\221\202\275' '\360\221\203\215' \
+              '\360\223\220\260' '\360\223\220\277' \
+              '\360\233\262\240' '\360\233\262\243' \
+              '\360\235\205\263' '\360\235\206\202'; do
             if printf '%s' "$out" | grep -q "$(printf "$seq")"; then
               echo "hostile final job: sequence $seq reached the output" >&2
               exit 1
@@ -1305,7 +1572,9 @@ jobs:
       # CLI, the planted rustc wrapper must never run, the
       # build stdout and stderr and the invoke and resolve
       # answers must all come back cleaned with the build
-      # status kept, cargo and rustc must be resolved and
+      # status kept, output over the byte cap on either stream
+      # must fail the run, an extensionless rust-toolchain
+      # entry must refuse, cargo and rustc must be resolved and
       # printed with the other programs, a CLI that is not 30.1.0
       # must be refused before any other CLI call, the
       # documented empty-environment invocation must run on
@@ -1323,7 +1592,7 @@ jobs:
           cat > "$fake_dir/stellar" <<'FAKE'
           #!/usr/bin/env bash
           printf '%s\n' "$*" >> "$FAKE_STELLAR_LOG"
-          env | grep -E '^(STELLAR_|CARGO_|RUST|GIT_|OPENSSL_(CONF|MODULES|ENGINES)=|SSL_CERT_|XDG_(CONFIG_HOME|DATA_HOME|CACHE_HOME|STATE_HOME|RUNTIME_DIR|CONFIG_DIRS|DATA_DIRS)=|CDPATH=|TMPDIR=|GLOBIGNORE=|LD_[A-Za-z0-9_]*=|GLIBC_TUNABLES=|BASH_ENV=|BASH_FUNC_|DYLD_[A-Za-z0-9_]*=|(HOST_|TARGET_)?(CC|CXX|CPP|AS|AR|LD|RANLIB|STRIP|NM|OBJCOPY|OBJDUMP)=|(CC|CXX|CPP|AS|AR|LD|RANLIB|STRIP|NM|OBJCOPY|OBJDUMP)_FOR_BUILD=)' \
+          env | grep -E '^(STELLAR_|CARGO_|RUST|GIT_|OPENSSL_(CONF|MODULES|ENGINES)=|SSL_CERT_|SSLKEYLOGFILE=|(SHELL|EDITOR|VISUAL|PAGER|LESSOPEN)=|XDG_(CONFIG_HOME|DATA_HOME|CACHE_HOME|STATE_HOME|RUNTIME_DIR|CONFIG_DIRS|DATA_DIRS)=|CDPATH=|TMPDIR=|GLOBIGNORE=|LD_[A-Za-z0-9_]*=|GLIBC_TUNABLES=|BASH_ENV=|BASH_FUNC_|DYLD_[A-Za-z0-9_]*=|(HOST_|TARGET_)?(CC|CXX|CPP|AS|AR|LD|RANLIB|STRIP|NM|OBJCOPY|OBJDUMP)=|(CC|CXX|CPP|AS|AR|LD|RANLIB|STRIP|NM|OBJCOPY|OBJDUMP)_FOR_BUILD=)' \
             | sed 's/^/LEAK /' >> "$FAKE_STELLAR_LOG" || true
           case "$*" in
             "--version")
@@ -1349,8 +1618,16 @@ jobs:
                 echo "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
               fi ;;
             *"contract build"*)
-              printf 'fake build stdout \033[31mred\033[0m\revil\330\234\342\200\213\342\200\214\342\200\215\342\200\216\342\200\217\342\200\250\342\200\251\342\200\256\342\201\240\342\201\246\302\255\302\205\357\273\277\363\240\200\201\363\240\200\240\363\240\201\277\357\277\271\357\277\273\342\201\252\342\201\257\341\240\216\315\217\357\270\200\357\270\217\363\240\204\200\363\240\207\257\177\302\233\342\200\252\342\200\253\342\200\254\342\200\255\342\201\241\342\201\242\342\201\243\342\201\244\342\201\247\342\201\250\342\201\251\341\205\237\341\205\240\343\205\244\357\276\240\n'
-              printf 'fake build output \033[31mred\033[0m\revil\330\234\342\200\213\342\200\214\342\200\215\342\200\216\342\200\217\342\200\250\342\200\251\342\200\256\342\201\240\342\201\246\302\255\302\205\357\273\277\363\240\200\201\363\240\200\240\363\240\201\277\357\277\271\357\277\273\342\201\252\342\201\257\341\240\216\315\217\357\270\200\357\270\217\363\240\204\200\363\240\207\257\177\302\233\342\200\252\342\200\253\342\200\254\342\200\255\342\201\241\342\201\242\342\201\243\342\201\244\342\201\247\342\201\250\342\201\251\341\205\237\341\205\240\343\205\244\357\276\240\n' >&2
+              if [ "${FAKE_OVERSIZED:-}" = "stdout" ]; then
+                python3 -c 'import sys; sys.stdout.write("x" * 1000001)'
+                exit 0
+              fi
+              if [ "${FAKE_OVERSIZED:-}" = "stderr" ]; then
+                python3 -c 'import sys; sys.stderr.write("x" * 1000001)'
+                exit 0
+              fi
+              printf 'fake build stdout \033[31mred\033[0m\revil\330\234\342\200\213\342\200\214\342\200\215\342\200\216\342\200\217\342\200\250\342\200\251\342\200\256\342\201\240\342\201\246\302\255\302\205\357\273\277\363\240\200\201\363\240\200\240\363\240\201\277\357\277\271\357\277\273\342\201\252\342\201\257\341\240\216\315\217\357\270\200\357\270\217\363\240\204\200\363\240\207\257\177\302\233\342\200\252\342\200\253\342\200\254\342\200\255\342\201\241\342\201\242\342\201\243\342\201\244\342\201\247\342\201\250\342\201\251\341\205\237\341\205\240\343\205\244\357\276\240\330\200\330\205\333\235\334\217\340\242\220\340\242\221\340\243\242\341\236\264\341\236\265\341\240\213\341\240\215\360\221\202\275\360\221\203\215\360\223\220\260\360\223\220\277\360\233\262\240\360\233\262\243\360\235\205\263\360\235\206\202\n'
+              printf 'fake build output \033[31mred\033[0m\revil\330\234\342\200\213\342\200\214\342\200\215\342\200\216\342\200\217\342\200\250\342\200\251\342\200\256\342\201\240\342\201\246\302\255\302\205\357\273\277\363\240\200\201\363\240\200\240\363\240\201\277\357\277\271\357\277\273\342\201\252\342\201\257\341\240\216\315\217\357\270\200\357\270\217\363\240\204\200\363\240\207\257\177\302\233\342\200\252\342\200\253\342\200\254\342\200\255\342\201\241\342\201\242\342\201\243\342\201\244\342\201\247\342\201\250\342\201\251\341\205\237\341\205\240\343\205\244\357\276\240\330\200\330\205\333\235\334\217\340\242\220\340\242\221\340\243\242\341\236\264\341\236\265\341\240\213\341\240\215\360\221\202\275\360\221\203\215\360\223\220\260\360\223\220\277\360\233\262\240\360\233\262\243\360\235\205\263\360\235\206\202\n' >&2
               if [ "${FAKE_BUILD_FAIL:-}" = "1" ]; then
                 exit 3
               fi
@@ -1445,6 +1722,8 @@ jobs:
             GIT_TEMPLATE_DIR=/tmp/evil GIT_SSH_COMMAND=evil \
             OPENSSL_CONF=/tmp/evil.cnf OPENSSL_MODULES=/tmp/evil \
             OPENSSL_ENGINES=/tmp/evil \
+            SSLKEYLOGFILE=/tmp/evil.log SHELL=/tmp/evil \
+            EDITOR=evil VISUAL=evil PAGER=evil LESSOPEN=evil \
             CDPATH=/tmp/evil TMPDIR=/tmp/evil GLOBIGNORE='*' \
             XDG_CONFIG_HOME=/tmp/evil \
             XDG_DATA_HOME=/tmp/evil XDG_CACHE_HOME=/tmp/evil \
@@ -1494,6 +1773,18 @@ jobs:
           grep -qF 'resolve_tool git optional' scripts/demo.sh
           grep -qF 'resolve_tool cc optional' scripts/demo.sh
           grep -qF 'resolve_tool wasm-opt optional' scripts/demo.sh
+          # Where git, the C compiler, or wasm-opt are present,
+          # as they are on this runner, their resolved lines are
+          # in the output too, not just in the script.
+          for label in git cc wasm-opt; do
+            if command -v "$label" >/dev/null 2>&1; then
+              printf '%s\n' "$out" | grep -qE "^$label: +/" || {
+                echo "resolved $label path was not printed:" >&2
+                printf '%s\n' "$out" >&2; exit 1
+              }
+            fi
+          done
+          grep -qF 'unset SSLKEYLOGFILE SHELL EDITOR VISUAL PAGER LESSOPEN' scripts/demo.sh
           grep -qF 'unset TMPDIR GLOBIGNORE' scripts/demo.sh
           grep -qF 'LC_ALL=C' scripts/demo.sh
           # The documented clean invocation and the in-script
@@ -1554,7 +1845,14 @@ jobs:
               '\363\240\201\277' '\357\277\271' '\357\277\273' \
               '\342\201\252' '\342\201\257' '\341\240\216' \
               '\315\217' '\357\270\200' '\357\270\217' \
-              '\363\240\204\200' '\363\240\207\257' '\177' '\302\233' '\342\200\252' '\342\200\253' '\342\200\254' '\342\200\255' '\342\201\241' '\342\201\242' '\342\201\243' '\342\201\244' '\342\201\246' '\342\201\247' '\342\201\250' '\342\201\251' '\341\205\237' '\341\205\240' '\343\205\244' '\357\276\240'; do
+              '\363\240\204\200' '\363\240\207\257' '\177' '\302\233' '\342\200\252' '\342\200\253' '\342\200\254' '\342\200\255' '\342\201\241' '\342\201\242' '\342\201\243' '\342\201\244' '\342\201\246' '\342\201\247' '\342\201\250' '\342\201\251' '\341\205\237' '\341\205\240' '\343\205\244' '\357\276\240' \
+              '\330\200' '\330\205' '\333\235' '\334\217' \
+              '\340\242\220' '\340\242\221' '\340\243\242' \
+              '\341\236\264' '\341\236\265' '\341\240\213' \
+              '\341\240\215' '\360\221\202\275' '\360\221\203\215' \
+              '\360\223\220\260' '\360\223\220\277' \
+              '\360\233\262\240' '\360\233\262\243' \
+              '\360\235\205\263' '\360\235\206\202'; do
             if printf '%s' "$out" | grep -q "$(printf "$seq")"; then
               echo "bidi, C1, or invisible sequence $seq reached the output" >&2
               exit 1
@@ -1686,6 +1984,23 @@ jobs:
           # would point rustup at a toolchain somebody else
           # chose, and a drifted channel.
           rm -f "$copy_root/repo/.cargo/config.toml"
+          # An extensionless rust-toolchain entry wins over
+          # rust-toolchain.toml in rustup, so a file or a link
+          # under that name in the repo root refuses before any
+          # CLI call, and the same refusal is asserted in the
+          # workflow jobs and the demo script so deleting any
+          # one copy fails here.
+          printf 'evil\n' > "$copy_root/repo/rust-toolchain"
+          expect_shell_refusal "extensionless rust-toolchain file" \
+            "could override the pinned toolchain; refusing"
+          rm -f "$copy_root/repo/rust-toolchain"
+          ln -s /tmp/planted-toolchain "$copy_root/repo/rust-toolchain"
+          expect_shell_refusal "extensionless rust-toolchain link" \
+            "could override the pinned toolchain; refusing"
+          rm -f "$copy_root/repo/rust-toolchain"
+          grep -qF 'test ! -e rust-toolchain' .github/workflows/test.yml
+          grep -qF 'test ! -L rust-toolchain' .github/workflows/test.yml
+          grep -qF 'rust-toolchain entry in the repo root' scripts/demo.sh
           expect_shell_refusal "missing rust-toolchain.toml" \
             "rust-toolchain.toml is missing"
           printf '[toolchain]\nchannel = "1.100.1"\npath = "/tmp/planted-toolchain"\n' \
@@ -1868,7 +2183,14 @@ jobs:
               '\363\240\201\277' '\357\277\271' '\357\277\273' \
               '\342\201\252' '\342\201\257' '\341\240\216' \
               '\315\217' '\357\270\200' '\357\270\217' \
-              '\363\240\204\200' '\363\240\207\257' '\177' '\302\233' '\342\200\252' '\342\200\253' '\342\200\254' '\342\200\255' '\342\201\241' '\342\201\242' '\342\201\243' '\342\201\244' '\342\201\246' '\342\201\247' '\342\201\250' '\342\201\251' '\341\205\237' '\341\205\240' '\343\205\244' '\357\276\240'; do
+              '\363\240\204\200' '\363\240\207\257' '\177' '\302\233' '\342\200\252' '\342\200\253' '\342\200\254' '\342\200\255' '\342\201\241' '\342\201\242' '\342\201\243' '\342\201\244' '\342\201\246' '\342\201\247' '\342\201\250' '\342\201\251' '\341\205\237' '\341\205\240' '\343\205\244' '\357\276\240' \
+              '\330\200' '\330\205' '\333\235' '\334\217' \
+              '\340\242\220' '\340\242\221' '\340\243\242' \
+              '\341\236\264' '\341\236\265' '\341\240\213' \
+              '\341\240\215' '\360\221\202\275' '\360\221\203\215' \
+              '\360\223\220\260' '\360\223\220\277' \
+              '\360\233\262\240' '\360\233\262\243' \
+              '\360\235\205\263' '\360\235\206\202'; do
             if printf '%s' "$out" | grep -q "$(printf "$seq")"; then
               echo "failing build: sequence $seq reached the output" >&2
               exit 1
@@ -1880,6 +2202,36 @@ jobs:
             exit 1
           fi
           echo "failing build: status kept, stdout cleaned, refused before deploy"
+          # CLI output is capped at 1000000 bytes a call, stdout
+          # and stderr each. A fake build answering with one
+          # byte over the cap on either stream, while exiting
+          # zero, must fail the run with the limit named, pass
+          # none of the oversized text through, and stop before
+          # deploy, rather than truncating and carrying on.
+          for stream in stdout stderr; do
+            rm -f "$log.final"
+            calls_before=$(wc -l < "$log")
+            if out=$(run_fake FAKE_WASM="$fake_dir/tahappay.wasm" \
+                FAKE_OVERSIZED="$stream"); then
+              echo "oversized $stream: expected refusal, run succeeded" >&2
+              exit 1
+            fi
+            printf '%s\n' "$out" | grep -qF \
+              "larger than the 1000000 byte limit" || {
+              echo "oversized $stream: expected the limit refusal, got:" >&2
+              printf '%s\n' "$out" >&2; exit 1
+            }
+            test "${#out}" -lt 100000 || {
+              echo "oversized $stream: oversized text reached the output" >&2
+              exit 1
+            }
+            tail -n "+$((calls_before + 1))" "$log" > "$fake_dir/delta"
+            if grep -q '^contract deploy ' "$fake_dir/delta"; then
+              echo "oversized $stream: deploy ran despite the cap" >&2
+              exit 1
+            fi
+            echo "oversized $stream: refused at the byte limit"
+          done
           # The documented invocation shape, exercised against
           # the fake: an empty environment with PATH and HOME
           # passed in, plus the two fake variables this harness

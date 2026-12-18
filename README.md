@@ -261,14 +261,20 @@ and template pointers), the XDG base directory variables
 `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`,
 `XDG_STATE_HOME`, `XDG_RUNTIME_DIR`, `XDG_CONFIG_DIRS`, and
 `XDG_DATA_DIRS`, `SSL_CERT_FILE` and `SSL_CERT_DIR`,
-`OPENSSL_CONF`, `OPENSSL_MODULES`, and `OPENSSL_ENGINES`, and
+`OPENSSL_CONF`, `OPENSSL_MODULES`, and `OPENSSL_ENGINES`,
+`SSLKEYLOGFILE`, which names a file OpenSSL appends TLS
+session secrets to, `SHELL`, `EDITOR`, `VISUAL`, and `PAGER`,
+which name programs other tools run, and `LESSOPEN`, which
+names a preprocessor less runs on files it opens, and
 the toolchain pointers a build script might call, `CC`, `CXX`,
 `CPP`, `AS`, `AR`, `LD`, `RANLIB`, `STRIP`, `NM`, `OBJCOPY`,
 and `OBJDUMP`, each in its plain, `HOST_`, `TARGET_`, and
 `_FOR_BUILD` spellings, except `LD_FOR_BUILD`, which the
 `LD_` refusal above already stops. It refuses
 to run, rather than guess, when a `.env` file sits in the repo
-root or any directory above it, when a `.stellar` entry or a
+root or any directory above it, when a `.stellar` entry, an
+extensionless `rust-toolchain` entry, which rustup reads ahead
+of `rust-toolchain.toml`, or a
 `.cargo/config` or `.cargo/config.toml` sits in the repo root,
 when the passwd entry cannot be read, when `HOME` differs from
 the home directory in the passwd entry, because cargo, rustup,
@@ -278,18 +284,21 @@ same account, when `rust-toolchain.toml` is missing or does not
 match the pinned channel and target list byte for byte, which
 is the same comparison CI makes and stops a `path` key in that
 file pointing rustup at a planted toolchain, or when the built
-wasm hash does not match the published pin.
+wasm hash does not match the published pin. CLI output is
+capped at 1000000 bytes a call, stdout and stderr each, the
+same bound the JavaScript demo puts on response bodies;
+passing it fails the run instead of truncating the answer.
 
 A run from 18 December 2026, if you would rather inspect than deploy:
 
-- Contract: `CDS5CJGVWME4ZHM2YNIKSPJ5W3VZWJLUHUXAVBXUL45IXYTITCCXK33Q`
-- Deploy: `0284b8c6431d4993428fdaedf213cf085f0f71f978b11d8455629d943b3b7010`
-- Fund: `a1d758bea68d888ef36152f506f554db448e2a34b05d0757562fdb9d0575e13c`
-- Submit milestone 1: `c002cb138d9871525c5be9db1985523a5a2136eb31b1bbe034679780df7daa30`
-- Approve milestone 1: `92255635164a3f96c6e4b38a741d19d8c54f4c8d0e06bd1b75842580a389b587`
-- Submit milestone 2: `80656886a3f73c0394b65f268385e6341c9cb1dd1310bc914231fc65467be14a`
-- Dispute milestone 2: `31ce11867435e6195e86eee4216c5f1b97262c431a97bea7bd3f5d0496a7d38c`
-- Resolve 60/40: `11ec104594917036804a794e0d47b91dfcfcb2a1df7303a004cc97e00391b350`
+- Contract: `CDMMRJQ2UPKL2MWJJKBS24A4VDJ6GRZ3NPSDSTF6NFFNEDLZIHSUTJU6`
+- Deploy: `f81c6f42a282b3306721f75ee18a75268281d295ce4105975cfcd06d31ff0b06`
+- Fund: `b224e526cda665492ba62b4ad64b1ed9607e974540dcff19cf03eeb1f7c2d004`
+- Submit milestone 1: `216f87d19720a5aef7830a58f2f5bedcf5ff8f79a56672921d4f9ca2cb986029`
+- Approve milestone 1: `2c3d16ea86ed23e68e833e98e2266505a73a86dfe4a980dcc2ed8942581f1f65`
+- Submit milestone 2: `e15cd1793645d3cfb4d6a052ad953ff5b53f23764a5879484ea52ebefa0d469b`
+- Dispute milestone 2: `bb23cee0240a89633f213ccfc9c6f9f9298e3989c9f310413f2dcef5e19cc0b9`
+- Resolve 60/40: `0198bbdeefc6bd8b7226f1fd70543877b5dbe9ee03092d6f49b6b2305908f52f`
 
 Contract wasm hash: `0c4eaa56dea78a701a7874f9ef7a73e2700d91416bf298a201006f278b3f9c08`. The web page refuses to
 render a job whose contract code does not match this hash.

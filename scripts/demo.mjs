@@ -36,13 +36,20 @@ import { join, sep } from "node:path";
 // word joiner and the invisible operators beside it, the soft
 // hyphen, the byte order mark, tag characters, interlinear
 // annotation marks, the deprecated format characters, the
-// Mongolian vowel separator, the combining grapheme joiner,
-// variation selectors, and the filler characters that render
-// as blank space while carrying no text, before anything
+// Mongolian vowel separator and its free variation selectors,
+// the combining grapheme joiner, variation selectors, the
+// filler characters that render as blank space while carrying
+// no text, and the format marks other scripts carry: the
+// Arabic number and end-of-ayah marks, the Syriac abbreviation
+// mark, the Arabic pound and piastre marks and the Arabic
+// disputed end of ayah, the Brahmi number sign and number
+// joiner, the Egyptian hieroglyph format controls, the
+// shorthand format controls, the musical begin and end marks,
+// and the Khmer inherent vowel marks, before anything
 // untrusted is printed.
 function cleanForTerminal(text) {
   return String(text).replace(
-    /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb\u{E0001}\u{E0020}-\u{E007F}\u{E0100}-\u{E01EF}]/gu,
+    /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u034f\u0600-\u0605\u061c\u06dd\u070f\u0890\u0891\u08e2\u115f\u1160\u17b4\u17b5\u180b-\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb\u{E0001}\u{E0020}-\u{E007F}\u{E0100}-\u{E01EF}\u{110BD}\u{110CD}\u{13430}-\u{1343F}\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D182}]/gu,
     "",
   );
 }

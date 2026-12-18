@@ -131,6 +131,11 @@
   // The all-zero account and contract addresses. The payer signed
   // the job terms at deployment and the token had to be a deployed
   // contract, so neither can be the zero address in a real job.
+  // The freelancer signs nothing at deployment, so a zero
+  // freelancer is only refused once a milestone shows work was
+  // delivered or settled, which the zero address cannot have
+  // signed for; that check sits after the milestone loop below,
+  // where the states are known.
   const ZERO_ACCOUNT = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
   const ZERO_CONTRACT = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
   // Milestone amounts are i128 values on chain, so nothing a real
@@ -268,6 +273,18 @@
     }
     if (total > I128_MAX) return null;
     if (asAmount(job.total) !== total) return null;
+    // A zero freelancer beside milestones that are all still
+    // pending, or all refunded, is a job nobody has delivered
+    // on yet and renders as it stands. The moment any milestone
+    // sits outside those two states, somebody submitted,
+    // disputed, or settled work, and the zero address cannot
+    // have signed for any of it, so the job is refused.
+    if ((String(job.freelancer) === ZERO_ACCOUNT ||
+         String(job.freelancer) === ZERO_CONTRACT) &&
+        milestones.some((m) =>
+          m.state !== "Pending" && m.state !== "Refunded")) {
+      return null;
+    }
     return {
       payer: String(job.payer),
       freelancer: String(job.freelancer),
@@ -799,8 +816,11 @@
   // The static loading text from the HTML, and the boot timer
   // message that replaces it on a slow load, both come down
   // once the page works. The loading text is what a reader sees
-  // for the first seconds and what stays on screen, announced
-  // through the live region, if the scripts never load at all.
+  // for the first seconds and what stays on screen if the
+  // scripts never load at all. It sits in the live region, but
+  // text already there when the page loads is not announced;
+  // only changes are, so the boot timer message that replaces
+  // it is the one a screen reader speaks.
   if (result.textContent.includes("have not finished loading yet") ||
       result.textContent.includes("Loading the job lookup")) {
     result.replaceChildren();

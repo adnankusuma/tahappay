@@ -204,39 +204,66 @@ unset path
 # characters, the word joiner and the invisible operators
 # beside it, the soft hyphen, the byte order mark, tag
 # characters, interlinear annotation marks, the deprecated
-# format characters, the Mongolian vowel separator, the
-# combining grapheme joiner, variation selectors, and the
-# filler characters that render as blank space while carrying
-# no text. Those arrive as multi-byte UTF-8 sequences a
+# format characters, the Mongolian vowel separator and its
+# free variation selectors, the combining grapheme joiner,
+# variation selectors, the filler characters that render as
+# blank space while carrying no text, and the format marks
+# other scripts carry: the Arabic number and end-of-ayah
+# marks, the Syriac abbreviation mark, the Arabic pound and
+# piastre marks and the Arabic disputed end of ayah, the
+# Brahmi number sign and number joiner, the Egyptian
+# hieroglyph format controls, the shorthand format controls,
+# the musical begin and end marks, and the Khmer inherent
+# vowel marks. Those arrive as multi-byte UTF-8 sequences a
 # byte-wise tr cannot name, so the filtering goes through
-# Python 3, which this script already needs. Bytes that are
-# not valid UTF-8 pass through unchanged. Values the script
-# acts on are shape-checked separately.
-print_clean() {
-  printf '%s' "$1" | "$PYTHON3_BIN" -I -c '
-import sys
-data = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
-kept = [
-    c for c in data
-    if c in "\t\n"
-    or not (
-        ord(c) < 0x20
-        or 0x7F <= ord(c) <= 0x9F
-        or ord(c) in (0x00AD, 0x034F, 0x061C, 0x115F, 0x1160,
-                      0x180E, 0x3164, 0xFEFF, 0xFFA0)
-        or 0x200B <= ord(c) <= 0x200F
-        or 0x2028 <= ord(c) <= 0x202E
-        or 0x2060 <= ord(c) <= 0x2064
-        or 0x2066 <= ord(c) <= 0x206F
-        or 0xFE00 <= ord(c) <= 0xFE0F
-        or 0xFFF9 <= ord(c) <= 0xFFFB
-        or ord(c) == 0xE0001
-        or 0xE0020 <= ord(c) <= 0xE007F
-        or 0xE0100 <= ord(c) <= 0xE01EF
+# Python 3, which this script already needs. It reads a chunk
+# at a time, so a long stream is cleaned as it arrives rather
+# than loaded whole. Bytes that are not valid UTF-8 pass
+# through unchanged. Values the script acts on are
+# shape-checked separately.
+clean_stream() {
+  "$PYTHON3_BIN" -I -c '
+import codecs, sys
+decoder = codecs.getincrementaldecoder("utf-8")("surrogateescape")
+def kept(data):
+    return "".join(
+        c for c in data
+        if c in "\t\n"
+        or not (
+            ord(c) < 0x20
+            or 0x7F <= ord(c) <= 0x9F
+            or ord(c) in (0x00AD, 0x034F, 0x061C, 0x06DD, 0x070F,
+                          0x0890, 0x0891, 0x08E2, 0x115F, 0x1160,
+                          0x17B4, 0x17B5, 0x180E, 0x3164, 0xFEFF,
+                          0xFFA0, 0x110BD, 0x110CD)
+            or 0x0600 <= ord(c) <= 0x0605
+            or 0x180B <= ord(c) <= 0x180D
+            or 0x200B <= ord(c) <= 0x200F
+            or 0x2028 <= ord(c) <= 0x202E
+            or 0x2060 <= ord(c) <= 0x2064
+            or 0x2066 <= ord(c) <= 0x206F
+            or 0xFE00 <= ord(c) <= 0xFE0F
+            or 0xFFF9 <= ord(c) <= 0xFFFB
+            or ord(c) == 0xE0001
+            or 0xE0020 <= ord(c) <= 0xE007F
+            or 0xE0100 <= ord(c) <= 0xE01EF
+            or 0x13430 <= ord(c) <= 0x1343F
+            or 0x1BCA0 <= ord(c) <= 0x1BCA3
+            or 0x1D173 <= ord(c) <= 0x1D182
+        )
     )
-]
-sys.stdout.buffer.write("".join(kept).encode("utf-8", "surrogateescape"))
+while True:
+    chunk = sys.stdin.buffer.read(65536)
+    if not chunk:
+        break
+    sys.stdout.buffer.write(
+        kept(decoder.decode(chunk)).encode("utf-8", "surrogateescape"))
+sys.stdout.buffer.write(
+    kept(decoder.decode(b"", True)).encode("utf-8", "surrogateescape"))
 '
+}
+print_clean() {
+  printf '%s' "$1" | clean_stream
 }
 
 # Every resolved program is printed, cleaned, so the whole set
@@ -340,6 +367,15 @@ unset SSL_CERT_FILE SSL_CERT_DIR
 # A planted config or engine could load code into the CLI network
 # calls or change how certificates are checked.
 unset OPENSSL_CONF OPENSSL_MODULES OPENSSL_ENGINES
+# SSLKEYLOGFILE names a file OpenSSL appends TLS session secrets
+# to; a planted value would write those secrets wherever it
+# points. SHELL, EDITOR, and VISUAL name programs other tools
+# run for a shell or an edit, PAGER names the program long
+# output is piped through, and LESSOPEN names a preprocessor
+# less runs on files it opens. The CLI, cargo, and git can all
+# reach one of those while this script runs, so none of them
+# rides along either.
+unset SSLKEYLOGFILE SHELL EDITOR VISUAL PAGER LESSOPEN
 # The CLI loads .env files from parent directories of the working
 # directory, not just the repo root. A .env in any ancestor could
 # set STELLAR_SEND, STELLAR_SIGN_WITH_KEY, STELLAR_AUTH_MODE or
@@ -361,6 +397,16 @@ while :; do
 done
 if [ -e .stellar ] || [ -L .stellar ]; then
   echo "a .stellar entry in the repo root could redirect identities; refusing" >&2
+  exit 1
+fi
+# Rustup also reads an extensionless rust-toolchain file, and
+# that file wins over rust-toolchain.toml when both sit in the
+# repo root. The pinned contents check further down reads only
+# the .toml file, so an extensionless file beside it could
+# swap the compiler under the build while the check still
+# passed. Any such entry, file or link, is refused here.
+if [ -e rust-toolchain ] || [ -L rust-toolchain ]; then
+  echo "a rust-toolchain entry in the repo root could override the pinned toolchain; refusing" >&2
   exit 1
 fi
 # A cargo config in the repo could set a rustc wrapper or linker
@@ -421,31 +467,58 @@ sha256() {
 # included, so build output gets the same cleaning and limit as
 # the network calls. The build passes a longer limit than the
 # network calls: a cold build compiles every dependency first.
+#
+# Both answers are capped at 1000000 bytes, the same bound the
+# JavaScript demo puts on response bodies. Every answer this
+# script reads is an address, a job record, or build output,
+# all far below that; a CLI or RPC streaming more is not
+# answering the question that was asked. Output goes to files
+# first and is measured before any of it reaches a shell
+# variable or the terminal, so an oversized answer is never
+# buffered whole in memory, and passing the cap fails the run
+# outright instead of truncating quietly and carrying on with
+# half an answer. Stderr is then streamed through the cleaner
+# a chunk at a time under the same cap.
+OUTPUT_LIMIT=1000000
 run_stellar() {
   local limit="$1"; shift
-  local err_file status
+  local out_file err_file status sizes out_size err_size
+  out_file=$("$MKTEMP_BIN")
   err_file=$("$MKTEMP_BIN")
   if [ -n "$TIMEOUT_BIN" ]; then
     # -k sends KILL ten seconds after the TERM at the limit, so
     # a CLI that ignores TERM still dies instead of hanging the
     # demo past its own time limit.
-    if "$TIMEOUT_BIN" -k 10s "$limit" "$STELLAR_BIN" "$@" 2>"$err_file"; then
+    if "$TIMEOUT_BIN" -k 10s "$limit" "$STELLAR_BIN" "$@" \
+        >"$out_file" 2>"$err_file"; then
       status=0
     else
       status=$?
     fi
   else
-    if "$STELLAR_BIN" "$@" 2>"$err_file"; then
+    if "$STELLAR_BIN" "$@" >"$out_file" 2>"$err_file"; then
       status=0
     else
       status=$?
     fi
   fi
+  sizes=$("$PYTHON3_BIN" -I -c \
+    'import os, sys; print(os.path.getsize(sys.argv[1]), os.path.getsize(sys.argv[2]))' \
+    "$out_file" "$err_file")
+  out_size=${sizes%% *}
+  err_size=${sizes##* }
+  if [ "$out_size" -gt "$OUTPUT_LIMIT" ] || \
+     [ "$err_size" -gt "$OUTPUT_LIMIT" ]; then
+    echo "CLI output is larger than the $OUTPUT_LIMIT byte limit this demo will read; refusing" >&2
+    "$RM_BIN" -f "$out_file" "$err_file"
+    return 1
+  fi
   if [ -s "$err_file" ]; then
-    print_clean "$("$CAT_BIN" "$err_file")" >&2
+    clean_stream < "$err_file" >&2
     echo >&2
   fi
-  "$RM_BIN" -f "$err_file"
+  "$CAT_BIN" "$out_file"
+  "$RM_BIN" -f "$out_file" "$err_file"
   return "$status"
 }
 
