@@ -20,6 +20,6 @@
   },
   "homepage": "https://github.com/adnankusuma/tahappay",
   "engines": {
-    "node": ">=22.12.0"
+    "node": ">=22.12.0 <23 || >=24"
   }
 }

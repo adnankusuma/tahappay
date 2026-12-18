@@ -33,9 +33,16 @@ import {
   hash,
 } from "@stellar/stellar-sdk";
 
+// Matches the engines range in package.json. A locked dependency
+// does not accept Node 23, so 23 is refused here with the same
+// boundary npm ci enforces, instead of failing later inside it.
 const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
-if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 12)) {
-  throw new Error(`Node 22.12 or newer required, running ${process.versions.node}`);
+const nodeOk =
+  (nodeMajor === 22 && nodeMinor >= 12) || nodeMajor >= 24;
+if (!nodeOk) {
+  throw new Error(
+    `Node 22.12 to 22.x, or 24 or newer, required; running ${process.versions.node}`,
+  );
 }
 const RPC_URL = process.env.RPC_URL ?? "https://soroban-testnet.stellar.org";
 {
@@ -308,10 +315,10 @@ async function send(tx, signers) {
     throw new Error(`send failed: ${JSON.stringify(sent.errorResult)}`);
   }
   if (sent.status !== "PENDING") {
-    throw new Error(`send not accepted: status ${sent.status}, run the demo again`);
+    throw new Error(`send not accepted: status ${JSON.stringify(String(sent.status))}, run the demo again`);
   }
   if (sent.hash !== expectedHash) {
-    throw new Error(`refusing to believe send result: hash ${sent.hash} != ${expectedHash}`);
+    throw new Error(`refusing to believe send result: hash ${JSON.stringify(String(sent.hash))} != ${expectedHash}`);
   }
   let result = await server.getTransaction(sent.hash);
   const pollDeadline = Date.now() + 90_000;
@@ -323,7 +330,7 @@ async function send(tx, signers) {
     result = await server.getTransaction(sent.hash);
   }
   if (result.status !== "SUCCESS") {
-    throw new Error(`transaction ${sent.hash} failed: ${result.status}`);
+    throw new Error(`transaction ${sent.hash} failed: ${JSON.stringify(String(result.status))}`);
   }
   if (result.txHash && result.txHash !== expectedHash) {
     throw new Error("refusing to believe result: txHash mismatch");

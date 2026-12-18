@@ -35,7 +35,8 @@ into milestones, and then takes both sides' excuses away.
    Submitted work is never clawed back either way.
 
 Every state change emits an event carrying the terms or the reason
-— creation with both parties, token, amounts, window and deadline;
+— creation with both parties, token, amounts, window, deadline
+and fund-by time;
 release marked as approval or as a silence claim; refunds and
 cancels naming the milestone indexes. Together with the ledger
 transactions, the full history of a job can be audited without a
@@ -55,9 +56,9 @@ or any Stellar asset the two sides already use.
 
 Prerequisites, with the versions the recorded demo ran on: Rust
 1.100.1 with the `wasm32v1-none` target (`rustup target add
-wasm32v1-none`), Stellar CLI 30.1.0, Node 22.12 or newer for the
-JavaScript demo, Python 3 for the web page server, and bash for
-the shell demo. Dependency versions are locked in `Cargo.lock` and
+wasm32v1-none`), Stellar CLI 30.1.0, Node 22.12 to 22.x or 24
+or newer for the JavaScript demo, Python 3 for the web page
+server, and bash for the shell demo. Dependency versions are locked in `Cargo.lock` and
 `package-lock.json`; the commands below use `--locked` and
 `npm ci` so they do not drift.
 
@@ -113,14 +114,14 @@ bash scripts/demo.sh
 
 A run from 18 December 2026, if you would rather inspect than deploy:
 
-- Contract: `CBFSDG4VZGNKLYDJXAQJOKOMA5IMHXDRCJUYQ5WZ3GNUVWC3YIN72L7Y`
-- Deploy: `b0a604ea97d95d43e46fe2cf3b8d53275a8c4f3b183bd824ad2e97528f8f6e6d`
-- Fund: `9247affb4a522cbe83534cf452ae2205b12601c3814c96708ae1ef5dcab780f6`
-- Submit milestone 1: `d4d431035067ce86413c72a646f8039b1a2fdeb0465c9cb04fd4130e3a23860d`
-- Approve milestone 1: `1683c63f379175ce22ec31bd9b5336cc22811eef51e09f0a3d87cfd0f961b279`
-- Submit milestone 2: `6613755fba52204772943f5a5a7c9bced6ff12199bce6bd5f460a15bf2e2ab7c`
-- Dispute milestone 2: `8179a6cbdfa32ad3966eeabea57f378864b538f411ba7212cc8091cd34a5a344`
-- Resolve 60/40: `b3c522dfb59fe3173e9670ca72aaff47daebf8c69b3755f8235e087b4c0cd3c4`
+- Contract: `CAKECUZ3EP5OHLDU5MIUYCG6COWWGYCZCGDKUPDJI67GNXTSS2HTN42V`
+- Deploy: `f3ca66261606212878c79de314642532a8724dbaaaf398e2ffc5242d271093ef`
+- Fund: `a4ef8540e9fe0f23437da8e3a9bf594848f16ca4753f092b4fedfc189b804d33`
+- Submit milestone 1: `fba8a4aa7e8d14951fb9fbcb5bf4d03345e9a4fbbde710bb75b6b0773d64bb31`
+- Approve milestone 1: `f733674687345a88fdf5dac5236c8552f0a0f562e17560fb4dc49082a7b4a01d`
+- Submit milestone 2: `45491682b5d8156d79bf22f20511e8967abf62702e5b514c9998874534e06b1a`
+- Dispute milestone 2: `40ce4307c7d2eb6303a44ea4162ecdad429632d84211388b72ec10686758a3f4`
+- Resolve 60/40: `1e6bfa91bd247513cfa55c4d4d0aeeccd85eba5c2f5dce3210a56d9af3e05823`
 
 Contract wasm hash: `8a8c6a0cdeb282864747287fd3345eabfacae6193f93791a20ad74aec65a3f66`. The web page refuses to
 render a job whose contract code does not match this hash.
@@ -151,7 +152,7 @@ python3 -m http.server --directory web 8000
 
 | Function | Who signs | What it does |
 | --- | --- | --- |
-| `__constructor` | payer | Creates the job with its milestones, review window and deadline |
+| `__constructor` | payer | Creates the job with the parties, token, milestones, review window, deadline and fund-by time |
 | `fund` | payer | Moves the full amount into the contract, once |
 | `submit_proof` | freelancer | Anchors the work hash, starts the review window |
 | `approve` | payer | Releases a submitted milestone now |

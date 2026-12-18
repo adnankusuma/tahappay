@@ -94,7 +94,11 @@
     if (deadline === null || deadline <= 0 ||
         deadline > nowSeconds + 5 * 365 * 24 * 3600 + 86400) return null;
     const fundBy = asCount(job.fund_by);
-    if (fundBy === null || fundBy <= 0 || fundBy > deadline) return null;
+    // The deadline is at most five years after creation, so a
+    // fund-by or submission time at or below five years before the
+    // deadline predates anything the contract can have produced.
+    const earliest = deadline - 5 * 365 * 24 * 3600;
+    if (fundBy === null || fundBy <= earliest || fundBy > deadline) return null;
     if (!Array.isArray(job.milestones)) return null;
     if (job.milestones.length < 1 || job.milestones.length > 10) return null;
     let total = 0n;
@@ -118,7 +122,8 @@
         if (proof !== "\u2014" || submittedAt !== 0) return null;
       } else {
         if (proof === "\u2014" || submittedAt === 0) return null;
-        if (submittedAt >= deadline || submittedAt > nowSeconds + 300) return null;
+        if (submittedAt <= earliest || submittedAt >= deadline ||
+            submittedAt > nowSeconds + 300) return null;
         // Milestones are delivered in order, so submission times
         // never go backwards along the list.
         if (submittedAt < lastSubmittedAt) return null;
@@ -203,7 +208,9 @@
     const head = document.createElement("thead");
     const headRow = document.createElement("tr");
     for (const label of ["#", "Amount", "State", "Proof hash", "Submitted"]) {
-      headRow.append(el("th", label));
+      const cell = el("th", label);
+      cell.scope = "col";
+      headRow.append(cell);
     }
     head.append(headRow);
     const body = document.createElement("tbody");
@@ -297,7 +304,24 @@
         }),
       );
       const entries = await server.getLedgerEntries(instanceKey);
+      const entryCount = entries?.entries?.length;
+      if (entryCount === 0) {
+        throw refused(
+          "That contract was not found on testnet, or its storage " +
+          "has archived and needs a restore before it can be read.",
+        );
+      }
+      if (entryCount !== 1) {
+        throw refused(
+          "The RPC returned an unexpected reply for that contract. Try again.",
+        );
+      }
       const executable = instanceExecutable(entries, instanceKey);
+      if (!executable) {
+        throw refused(
+          "The RPC returned an unexpected reply for that contract. Try again.",
+        );
+      }
       const wasmHash = executable?.type === "contractExecutableWasm" &&
           executable.wasmHash?.value?.length === 32
         ? [...executable.wasmHash.value]
@@ -310,15 +334,17 @@
         );
       }
       const instanceLedger = entries.latestLedger;
-      const contract = new Contract(contractId);
-      const tx = new TransactionBuilder(new Account(SIM_SOURCE, "0"), {
-        fee: BASE_FEE,
-        networkPassphrase: Networks.TESTNET,
-      })
-        .addOperation(contract.call("get_job"))
-        .setTimeout(30)
-        .build();
-      const sim = await server.simulateTransaction(tx);
+      const readJob = async () => {
+        const tx = new TransactionBuilder(new Account(SIM_SOURCE, "0"), {
+          fee: BASE_FEE,
+          networkPassphrase: Networks.TESTNET,
+        })
+          .addOperation(new Contract(contractId).call("get_job"))
+          .setTimeout(30)
+          .build();
+        return server.simulateTransaction(tx);
+      };
+      const sim = await readJob();
       if (rpc.Api.isSimulationError(sim)) {
         throw new Error(sim.error);
       }
@@ -359,6 +385,21 @@
         .filter((m) => ["Pending", "Submitted", "Disputed"].includes(m.state))
         .reduce((sum, m) => sum + m.amount, 0n);
       if (checked.funded && tokenBalance < owed) {
+        // A payout landing between the job read and the balance
+        // read, inside the ledger tolerance above, pairs the older
+        // open milestones with the newer lower balance. That is a
+        // race on a healthy job, not an underfunded escrow, so the
+        // job is read once more and only a balance still short
+        // against unchanged milestone states is refused as short.
+        const again = await readJob();
+        if (seq !== lookupSeq) return;
+        checkLedger(again.latestLedger, balanceSim.latestLedger);
+        if (rpc.Api.isSimulationError(again)) throw ledgerMoved();
+        const rechecked = validateJob(scValToNative(again.result.retval), contractId);
+        const sameStates = rechecked && rechecked.funded === checked.funded &&
+          rechecked.milestones.length === checked.milestones.length &&
+          rechecked.milestones.every((m, i) => m.state === checked.milestones[i].state);
+        if (!sameStates) throw ledgerMoved();
         throw refused(
           "Refused: the token balance is below what the open milestones owe.",
         );
@@ -411,8 +452,16 @@
   });
 
   // The page is ready: stop the boot timer that would otherwise
-  // report that the scripts never finished loading.
+  // report that the scripts never finished loading. On a slow load
+  // the timer may already have fired; its message does not stay on
+  // screen once the page works. The button ships disabled in the
+  // HTML so it cannot be pressed before this script attaches, and
+  // is enabled here.
   clearTimeout(window.__tahapPayLoadTimer);
+  if (result.textContent.includes("did not finish loading")) {
+    result.replaceChildren();
+  }
+  button.disabled = false;
 
   // Allow links like index.html?contract=C... from the demo output.
   const fromUrl = new URLSearchParams(location.search).get("contract");

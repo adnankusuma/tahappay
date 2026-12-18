@@ -29,14 +29,51 @@ done
 # when it is set, so a planted value could point the demo at a
 # different set of identities than the ones in the home directory.
 unset XDG_CONFIG_HOME
-if [ -e .env ] || [ -L .env ]; then
-  echo "a .env file in the repo root could redirect the CLI; refusing" >&2
-  exit 1
-fi
+# Build-time wrappers from the environment would run arbitrary code
+# during the contract build, so they do not get to ride along either.
+unset RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER
+unset CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER
+# The CLI loads .env files from parent directories of the working
+# directory, not just the repo root. A .env in any ancestor could
+# set STELLAR_SEND, STELLAR_SIGN_WITH_KEY, STELLAR_AUTH_MODE or
+# STELLAR_RPC_HEADERS, point XDG_CONFIG_HOME at other identities,
+# or set RUSTC_WRAPPER to run code at build time, and explicit
+# flags do not override all of those. Refuse if any ancestor of
+# the repo root, the repo root included, carries a .env.
+REPO_ROOT=$(pwd -P)
+dir="$REPO_ROOT"
+while :; do
+  if [ -e "$dir/.env" ] || [ -L "$dir/.env" ]; then
+    echo "a .env file in $dir could redirect the CLI; refusing" >&2
+    exit 1
+  fi
+  [ "$dir" = "/" ] && break
+  dir=$(dirname "$dir")
+done
 if [ -e .stellar ] || [ -L .stellar ]; then
   echo "a .stellar entry in the repo root could redirect identities; refusing" >&2
   exit 1
 fi
+# A cargo config in the repo could set a rustc wrapper or linker
+# and run code at build time. Ancestor cargo configs are a known
+# residual: they are also where legitimate wrappers such as sccache
+# are configured, so this script refuses only its own repo root
+# and leaves the ancestors to the person running it.
+if [ -e .cargo/config.toml ] || [ -L .cargo/config.toml ] || \
+   [ -e .cargo/config ] || [ -L .cargo/config ]; then
+  echo "a cargo config in the repo root could redirect the build; refusing" >&2
+  exit 1
+fi
+# Identity config comes from the home directory in the passwd
+# entry, never from the HOME variable, so a planted HOME cannot
+# swap in a different set of identities. The config directory is
+# passed explicitly on every CLI call below.
+PASSWD_HOME=$(python3 -I -c 'import os, pwd; print(pwd.getpwuid(os.getuid()).pw_dir)')
+if [ -z "$PASSWD_HOME" ] || [ "${PASSWD_HOME#/}" = "$PASSWD_HOME" ]; then
+  echo "could not read the home directory from the passwd entry; refusing" >&2
+  exit 1
+fi
+CONFIG_DIR="$PASSWD_HOME/.config/stellar"
 NETWORK="testnet"
 RPC_URL="https://soroban-testnet.stellar.org"
 PASSPHRASE="Test SDF Network ; September 2015"
@@ -59,10 +96,10 @@ sha256() {
   fi
 }
 
-PAYER=$(stellar keys address "$PAYER_IDENTITY")
-FREELANCER=$(stellar keys address "$FREELANCER_IDENTITY")
+PAYER=$(stellar keys address --config-dir "$CONFIG_DIR" "$PAYER_IDENTITY")
+FREELANCER=$(stellar keys address --config-dir "$CONFIG_DIR" "$FREELANCER_IDENTITY")
 # The native XLM token contract on this network.
-TOKEN=$(stellar contract id asset --asset native --network "$NETWORK" --rpc-url "$RPC_URL" --network-passphrase "$PASSPHRASE")
+TOKEN=$(stellar contract id asset --config-dir "$CONFIG_DIR" --asset native --network "$NETWORK" --rpc-url "$RPC_URL" --network-passphrase "$PASSPHRASE")
 
 # Check the shapes before printing or using them. A CLI answer that
 # is not an address of the right kind means something is off with
@@ -90,7 +127,7 @@ echo "Freelancer: $FREELANCER"
 echo "Token:      $TOKEN"
 
 echo "Building..."
-stellar contract build --locked
+stellar contract build --locked --config-dir "$CONFIG_DIR"
 
 WASM=target/wasm32v1-none/release/tahappay.wasm
 BUILT_HASH=$(sha256 "$WASM")
@@ -106,6 +143,7 @@ DEADLINE=$(( $(date +%s) + 86400 ))
 
 echo "Deploying..."
 CONTRACT=$(stellar contract deploy \
+  --config-dir "$CONFIG_DIR" \
   --wasm "$WASM" \
   --source "$PAYER_IDENTITY" \
   --network "$NETWORK" \
@@ -127,9 +165,29 @@ if ! [[ "$CONTRACT" =~ ^C[A-Z2-7]{55}$ ]]; then
 fi
 echo "Contract:   $CONTRACT"
 
+# --send is explicit both ways. Without it, a STELLAR_SEND value
+# reaching the CLI could turn a funding call into a simulation that
+# still prints like a success, or turn a read into a paid send.
 invoke() {
   local source="$1"; shift
   stellar contract invoke \
+    --config-dir "$CONFIG_DIR" \
+    --send yes \
+    --id "$CONTRACT" \
+    --source "$source" \
+    --network "$NETWORK" \
+    --rpc-url "$RPC_URL" \
+    --network-passphrase "$PASSPHRASE" \
+    --inclusion-fee 100000 \
+    --resource-fee 50000000 \
+    -- "$@"
+}
+
+invoke_view() {
+  local source="$1"; shift
+  stellar contract invoke \
+    --config-dir "$CONFIG_DIR" \
+    --send no \
     --id "$CONTRACT" \
     --source "$source" \
     --network "$NETWORK" \
@@ -141,7 +199,7 @@ invoke() {
 }
 
 echo "Checking the deployed job terms before funding..."
-TERMS=$(invoke "$PAYER_IDENTITY" get_job)
+TERMS=$(invoke_view "$PAYER_IDENTITY" get_job)
 # Explicit checks with a nonzero exit, not assert: PYTHONOPTIMIZE
 # strips assert statements, which would turn this into a no-op.
 # The -I flag keeps user site packages and PYTHON* variables out.
@@ -188,6 +246,8 @@ echo "Both sides settle 60/40..."
 # for the demo both identities are local. Pass the identity name, never
 # the secret key itself, so no secret lands in the process list.
 stellar contract invoke \
+  --config-dir "$CONFIG_DIR" \
+  --send yes \
   --id "$CONTRACT" \
   --source "$PAYER_IDENTITY" \
   --sign-with-key "$FREELANCER_IDENTITY" \
@@ -198,7 +258,7 @@ stellar contract invoke \
   --resource-fee 50000000 \
   -- resolve --index 1 --freelancer_bps 6000
 
-FINAL=$(invoke "$PAYER_IDENTITY" get_job)
+FINAL=$(invoke_view "$PAYER_IDENTITY" get_job)
 # Do not print a settled-looking final state, or Done, on a job that
 # did not actually settle. The checks run first; only then is the
 # state shown.
@@ -222,6 +282,8 @@ check(int(job["deadline"]) == int(os.environ["DEADLINE"]), "deadline")
 check(int(job["fund_by"]) == int(os.environ["DEADLINE"]), "fund by")
 ' <<< "$FINAL"
 BALANCE=$(stellar contract invoke \
+  --config-dir "$CONFIG_DIR" \
+  --send no \
   --id "$TOKEN" \
   --source "$PAYER_IDENTITY" \
   --network "$NETWORK" \
@@ -230,13 +292,22 @@ BALANCE=$(stellar contract invoke \
   --inclusion-fee 100000 \
   --resource-fee 50000000 \
   -- balance --id "$CONTRACT")
+# The balance string comes from the CLI and the RPC behind it, so
+# it is checked against a plain number shape and never echoed raw:
+# a hostile answer could carry terminal control sequences.
+if ! [[ "$BALANCE" =~ ^\"?[0-9]+\"?$ ]]; then
+  echo "contract balance answer was not a plain number; refusing" >&2
+  exit 1
+fi
 if [ "$BALANCE" != '"0"' ] && [ "$BALANCE" != "0" ]; then
-  echo "contract balance is not zero at the end: $BALANCE" >&2
+  echo "contract balance is not zero at the end" >&2
   exit 1
 fi
 
 echo "Final job state:"
-echo "$FINAL"
+# Re-serialize through the JSON parser instead of echoing the raw
+# CLI answer, so nothing in it can reach the terminal unescaped.
+python3 -I -c 'import json, sys; print(json.dumps(json.load(sys.stdin), indent=2))' <<< "$FINAL"
 echo "Contract balance: $BALANCE"
 echo
 echo "Done. Contract id: $CONTRACT"

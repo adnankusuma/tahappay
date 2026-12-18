@@ -12,8 +12,28 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       # Actions are pinned by full commit SHA. The version each SHA
-      # came from is noted next to it.
+      # came from is noted next to it. The checkout token is not
+      # persisted, so test code from a pull request cannot read it
+      # out of the local git config.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.1
+          targets: wasm32v1-none
+      - run: cargo test --locked
+
+  # Verification runs in its own job on a fresh checkout. It never
+  # runs the pull request test code first, so nothing a test does
+  # to the working tree can make the checks below pass on files
+  # that differ from what was pushed.
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.100.1
@@ -21,7 +41,6 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22.12.0
-      - run: cargo test --locked
       - run: npm ci
       # The vendored browser bundle must be the exact dist file of
       # the locked SDK version, not a copy that drifted.
