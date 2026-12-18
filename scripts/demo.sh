@@ -12,7 +12,14 @@ cd "$(dirname "$0")/.."
 
 # Testnet only, hardcoded. This script spends from local identities,
 # so it must never be pointed at mainnet by an environment variable.
+# Environment must not redirect this script: a planted STELLAR_RPC_URL
+# or passphrase in the environment or a .env file would otherwise win
+# over the testnet network config. Clear them and pass the RPC and
+# passphrase explicitly on every network call below.
+unset STELLAR_RPC_URL STELLAR_NETWORK_PASSPHRASE STELLAR_NETWORK || true
 NETWORK="testnet"
+RPC_URL="https://soroban-testnet.stellar.org"
+PASSPHRASE="Test SDF Network ; September 2015"
 # Identity names are hardcoded like the network. An environment
 # override could point the demo at a different local identity, or at
 # a raw secret key that would land in the process list.
@@ -22,7 +29,7 @@ FREELANCER_IDENTITY="freelancer"
 PAYER=$(stellar keys address "$PAYER_IDENTITY")
 FREELANCER=$(stellar keys address "$FREELANCER_IDENTITY")
 # The native XLM token contract on this network.
-TOKEN=$(stellar contract id asset --asset native --network "$NETWORK")
+TOKEN=$(stellar contract id asset --asset native --network "$NETWORK" --rpc-url "$RPC_URL" --network-passphrase "$PASSPHRASE")
 
 if [ "$PAYER" = "$FREELANCER" ]; then
   echo "payer and freelancer identities must be different accounts" >&2
@@ -46,14 +53,26 @@ CONTRACT=$(stellar contract deploy \
   --wasm "$WASM" \
   --source "$PAYER_IDENTITY" \
   --network "$NETWORK" \
+  --rpc-url "$RPC_URL" \
+  --network-passphrase "$PASSPHRASE" \
+  --resource-fee 500000000 \
   -- \
   --payer "$PAYER" \
   --freelancer "$FREELANCER" \
   --token "$TOKEN" \
   --amounts '["30000000","70000000"]' \
   --review_window 3600 \
-  --deadline "$DEADLINE")
+  --deadline "$DEADLINE" \
+  --fund_by "$DEADLINE")
 echo "Contract:   $CONTRACT"
+case "$CONTRACT" in
+  C???????????????????????????????????????????????????????) ;;
+  *) echo "deploy did not return a contract id: $CONTRACT" >&2; exit 1 ;;
+esac
+if [ "${#CONTRACT}" -ne 56 ]; then
+  echo "deploy did not return a contract id: $CONTRACT" >&2
+  exit 1
+fi
 
 invoke() {
   local source="$1"; shift
@@ -61,9 +80,17 @@ invoke() {
     --id "$CONTRACT" \
     --source "$source" \
     --network "$NETWORK" \
-    --resource-fee 100000000 \
+    --rpc-url "$RPC_URL" \
+    --network-passphrase "$PASSPHRASE" \
+    --resource-fee 50000000 \
     -- "$@"
 }
+
+echo "Checking the deployed job terms before funding..."
+TERMS=$(invoke "$PAYER_IDENTITY" get_job)
+echo "$TERMS" | grep -q "$PAYER"
+echo "$TERMS" | grep -q "$FREELANCER"
+echo "$TERMS" | grep -q "$TOKEN"
 
 echo "Funding 10 XLM..."
 invoke "$PAYER_IDENTITY" fund
@@ -101,15 +128,22 @@ stellar contract invoke \
   --source "$PAYER_IDENTITY" \
   --sign-with-key "$FREELANCER_IDENTITY" \
   --network "$NETWORK" \
-  --resource-fee 100000000 \
+  --rpc-url "$RPC_URL" \
+  --network-passphrase "$PASSPHRASE" \
+  --resource-fee 50000000 \
   -- resolve --index 1 --freelancer_bps 6000
 
 echo "Final job state:"
 FINAL=$(invoke "$PAYER_IDENTITY" get_job)
 echo "$FINAL"
 # Do not print Done on a job that did not actually settle.
-echo "$FINAL" | grep -q Released
-echo "$FINAL" | grep -q Resolved
+echo "$FINAL" | python3 -c '
+import json, sys
+job = json.load(sys.stdin)
+states = [m["state"] for m in job["milestones"]]
+assert states == ["Released", "Resolved"], states
+assert job["funded"] is True
+'
 
 echo
 echo "Done. Contract id: $CONTRACT"

@@ -79,6 +79,9 @@
                 },
                 {
                   "u64": "1086400"
+                },
+                {
+                  "u64": "1086400"
                 }
               ]
             }
@@ -121,6 +124,9 @@
               "args": [
                 {
                   "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+                },
+                {
+                  "i128": "250"
                 }
               ]
             }
@@ -138,6 +144,9 @@
               "args": [
                 {
                   "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+                },
+                {
+                  "i128": "250"
                 }
               ]
             }
@@ -239,6 +248,9 @@
               "args": [
                 {
                   "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+                },
+                {
+                  "i128": "100"
                 }
               ]
             }
@@ -256,6 +268,9 @@
               "args": [
                 {
                   "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+                },
+                {
+                  "i128": "100"
                 }
               ]
             }
@@ -600,6 +615,14 @@
                           },
                           {
                             "key": {
+                              "symbol": "fund_by"
+                            },
+                            "val": {
+                              "u64": "1086400"
+                            }
+                          },
+                          {
+                            "key": {
                               "symbol": "funded"
                             },
                             "val": {
@@ -729,7 +752,7 @@
           },
           "ext": "v0"
         },
-        "live_until": 500000
+        "live_until": 700000
       },
       {
         "entry": {
@@ -1002,7 +1025,7 @@
           },
           "ext": "v0"
         },
-        "live_until": 500000
+        "live_until": 700000
       }
     ]
   },

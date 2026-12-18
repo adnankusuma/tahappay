@@ -12,7 +12,8 @@ into milestones, and then takes both sides' excuses away.
 
 1. The payer deploys one contract for the job and signs the terms:
    who pays, who works, which token, how much each milestone is
-   worth, how long the review window lasts, and the job deadline.
+   worth, how long the review window lasts, the job deadline, and
+   the fund-by time after which funding is no longer accepted.
    The token has to be a contract that already exists.
 2. The payer funds the full amount. From here the freelancer can see
    the money sitting in the contract before writing a single line.
@@ -52,14 +53,19 @@ or any Stellar asset the two sides already use.
 
 ## Run the tests
 
-Prerequisites: Rust with the `wasm32v1-none` target, the Stellar
-CLI, and Node 22.12 or newer for the JavaScript demo.
+Prerequisites, with the versions the recorded demo ran on: Rust
+1.100.1 with the `wasm32v1-none` target (`rustup target add
+wasm32v1-none`), Stellar CLI 30.1.0, Node 22.12 or newer for the
+JavaScript demo, Python 3 for the web page server, and bash for
+the shell demo. Dependency versions are locked in `Cargo.lock` and
+`package-lock.json`; the commands below use `--locked` and
+`npm ci` so they do not drift.
 
 ```bash
 cargo test --locked
 ```
 
-Twenty-five tests cover the happy path, the silent-payer claim at the exact
+Twenty-nine tests cover the happy path, the silent-payer claim at the exact
 second the window ends, disputes, delivering a later milestone while
 an earlier one is disputed, mutual cancel of pending milestones,
 split rounding (dust goes to the payer, the two payouts always add
@@ -71,7 +77,10 @@ that does not exist, submission and funding at or after the
 deadline, a zero proof hash, a disputed split on a near-maximum
 amount, the same proof hash being rejected for a second milestone,
 stray tokens being swept to an agreed recipient without touching
-escrow, a payout that a fee-skimming token tries to short-change
+escrow, cancel and sweep reverting when the signed amount no longer
+matches the state, dispute-all freezing every open window at once,
+funding after the agreed fund-by time, one of two signatures not
+enough for a both-sides call, a payout that a fee-skimming token tries to short-change
 reverting in full, and every mutating call failing without the
 right signature.
 
@@ -103,14 +112,17 @@ bash scripts/demo.sh
 
 A run from 18 December 2026, if you would rather inspect than deploy:
 
-- Contract: `CCHFVJPFAT4AOGDV4P2M7N45TAIDNOS7IDTP2RT5I6E5YAJB5V7GSCQL`
-- Deploy: `9f18dbd3ecae536a19b02c940f3dde6022f75c344e9540ce2d05a971057ac9e2`
-- Fund: `e2ad6229cd2c22372f6e2a0a9125325ef4d3b213a0999edca5188780cd77fea1`
-- Submit milestone 1: `1b72ddeeb9f16481a325938537e26ec499335c46f2f7a9fef4df976676518d29`
-- Approve milestone 1: `ae90b4d8af2bf59a9b21e8acb2fafd32e957cdaec45ed8bae865eb7070106812`
-- Submit milestone 2: `2148ecb7f1ea7535091cb8e73402f92b99efe37471851cea63741b256d462921`
-- Dispute milestone 2: `1419b5e37654bc5e60e2974a3f8ed06df89bcd5373713ce4b669c81fca29b4de`
-- Resolve 60/40: `c991a88d85cd5c660a534287daf682d7fdb1a8659775575e1d38b058c279c679`
+- Contract: `CDAV53QSBUPNJV34DOX5E67RCOVOFVFN27QWSWPO2JWL3TPT2H2MSQNJ`
+- Deploy: `2390f12c3fcb05e70cff35cce259e7e3d8260be3816e2e699b8a54b19fd6051f`
+- Fund: `05cf0d04de3db830d0981e50a3f7130818caf62a1f0dc0114c5b0318a3d21fff`
+- Submit milestone 1: `5b7516604356a8216cc6eee5c70ffe838eeedd0a3418658512b4a9e5ef37ad51`
+- Approve milestone 1: `e175b892158020597770bd0fdaf940116be93fbe23c21844d677290ef98add07`
+- Submit milestone 2: `52669302ada12b16404ea2734e69c6a718e9f02f4a23423638c8a5812ab7c253`
+- Dispute milestone 2: `931b4f9e931fb5d1fa037bb1555a30ed7cda32ba73a1b2759896a5653a7d7288`
+- Resolve 60/40: `9ced93c12e5b1dde1833225f392e552a00eb5f632f3c4c6cabdb413715e5d7b2`
+
+Contract wasm hash: `c47e345b35c3dd990d4304f79f4b8f5045ba8843bb20a61760b03f3c7cb19ed8`. The web page refuses to
+render a job whose contract code does not match this hash.
 
 Milestone 1 ended Released, milestone 2 ended Resolved, and the
 contract balance went back to zero.
@@ -135,10 +147,11 @@ python3 -m http.server --directory web 8000
 | `approve` | payer | Releases a submitted milestone now |
 | `claim_after_window` | freelancer | Releases a submitted milestone after the window |
 | `dispute` | payer | Freezes a submitted milestone inside the window |
+| `dispute_all` | payer | Freezes every submitted milestone still inside its window |
 | `resolve` | payer and freelancer | Settles a dispute with an agreed split in basis points |
 | `reclaim_unsubmitted` | payer | Takes back never-submitted milestones after the deadline |
-| `cancel_pending` | payer and freelancer | Refunds never-submitted milestones early, by mutual agreement |
-| `sweep_excess` | payer and freelancer | Sends tokens above what open milestones owe to an agreed recipient |
+| `cancel_pending` | payer and freelancer | Refunds never-submitted milestones early, by mutual agreement on the exact amount |
+| `sweep_excess` | payer and freelancer | Sends an agreed exact amount above what open milestones owe to an agreed recipient |
 | `get_job` | anyone | Reads the whole job in one call |
 
 ## Honest limits
@@ -165,12 +178,22 @@ python3 -m http.server --directory web 8000
   checks the token address and the funded flag before starting.
 - The review window has a one hour floor because silence pays.
   Pick a window you would be happy to be paid by default under.
-- Contract storage is topped up to 500,000 ledgers, roughly a
-  month, on every change. A dispute left untouched longer than
-  that can archive and need a restore before calls work again. The
-  money is not lost, it is just asleep. Longer storage bumps would
-  rent the contract code for months up front and make deployment
-  far more expensive.
+- Contract storage is topped up toward 700,000 ledgers on every
+  change, leaving at least about 650,000 ledgers, roughly five
+  weeks, after the last change. That covers even the longest
+  review window. A dispute left untouched longer than that can
+  archive and need a restore before calls work again. The money is
+  not lost, it is just asleep. Longer storage bumps would rent the
+  contract code for months up front and make deployment far more
+  expensive.
+- Job limits: 1 to 10 milestones, review window between one hour
+  and thirty days, deadline at most five years out, funding only
+  until the agreed fund-by time. The freelancer does not sign the
+  terms at creation; submitting the first proof is their consent,
+  after checking the token address and the funded flag. Reading a
+  job needs a Stellar RPC endpoint, and old events eventually age
+  out of RPC retention, so a full audit of an old job needs ledger
+  archive data.
 - A proof hash can only be used once per job, so the same delivery
   cannot be sold as two milestones in one job. Nothing stops the
   same hash appearing in a different job; that is a reputation

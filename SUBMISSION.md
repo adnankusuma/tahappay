@@ -34,11 +34,11 @@ no indexer.
 ## It runs
 
 Testnet contract:
-CCHFVJPFAT4AOGDV4P2M7N45TAIDNOS7IDTP2RT5I6E5YAJB5V7GSCQL
+CDAV53QSBUPNJV34DOX5E67RCOVOFVFN27QWSWPO2JWL3TPT2H2MSQNJ
 
 That job funded 10 XLM across two milestones. The first was submitted
 and approved. The second was submitted, disputed, and settled 60/40
-with both signatures. All seven transaction hashes are in the README,
+with both signatures. The seven core job transaction hashes are in the README,
 and the contract balance ended at zero.
 
 To run it yourself: stellar contract build --locked, npm ci, then node
@@ -48,7 +48,7 @@ that reads any job straight from Soroban RPC.
 
 ## Testing
 
-Twenty-five contract tests, all passing. They cover the happy path, the
+Twenty-nine contract tests, all passing. They cover the happy path, the
 silent-payer claim at the exact second the window ends, a dispute
 freezing both sides out, delivering a later milestone while an
 earlier one is disputed, mutual cancel, split rounding where the
@@ -59,7 +59,9 @@ constructor validation including degenerate addresses, the payer
 signature and a token that does not exist, late submission, a zero
 proof hash, the same proof being rejected for a second milestone,
 stray tokens being swept to an agreed recipient without touching
-escrow, a fee-skimming token payout reverting in full, and calls
+escrow, cancel and sweep amounts bound to what both sides signed,
+dispute-all, funding expiry, one-of-two signatures failing, a
+fee-skimming token payout reverting in full, and calls
 failing without the right signature.
 
 ## What is not done

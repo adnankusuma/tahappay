@@ -83,6 +83,7 @@ pub struct Job {
     pub funded: bool,
     pub review_window: u64,
     pub deadline: u64,
+    pub fund_by: u64,
     pub milestones: Vec<Milestone>,
 }
 
@@ -107,6 +108,7 @@ impl TahapPay {
         amounts: Vec<i128>,
         review_window: u64,
         deadline: u64,
+        fund_by: u64,
     ) -> Result<(), Error> {
         // The payer signs the terms at deployment, so nobody can create
         // a job that names someone else as the payer. The freelancer
@@ -139,6 +141,13 @@ impl TahapPay {
         }
         let now = env.ledger().timestamp();
         if deadline <= now || deadline > now.saturating_add(MAX_JOB_DURATION) {
+            return Err(Error::BadDeadline);
+        }
+        // Funding has its own expiry inside the signed terms. A payer
+        // authorization collected at agreement time cannot be executed
+        // years later, after circumstances changed, just because the
+        // job deadline is far away.
+        if fund_by <= now || fund_by > deadline {
             return Err(Error::BadDeadline);
         }
 
@@ -175,12 +184,13 @@ impl TahapPay {
             funded: false,
             review_window,
             deadline,
+            fund_by,
             milestones,
         };
         env.storage().instance().set(&DataKey::Job, &job);
         // Same TTL bump as every later save, so a job left unfunded
         // for a while does not archive sooner than the README says.
-        env.storage().instance().extend_ttl(450_000, 500_000);
+        env.storage().instance().extend_ttl(650_000, 700_000);
         env.events().publish(
             (symbol_short!("created"),),
             (
@@ -190,6 +200,7 @@ impl TahapPay {
                 amounts,
                 job.review_window,
                 job.deadline,
+                job.fund_by,
             ),
         );
         Ok(())
@@ -202,7 +213,9 @@ impl TahapPay {
         if job.funded {
             return Err(Error::AlreadyFunded);
         }
-        if env.ledger().timestamp() >= job.deadline {
+        if env.ledger().timestamp() >= job.deadline
+            || env.ledger().timestamp() >= job.fund_by
+        {
             return Err(Error::DeadlinePassed);
         }
         job.payer.require_auth();
@@ -351,6 +364,41 @@ impl TahapPay {
         Ok(())
     }
 
+    /// Dispute every submitted milestone that is still inside its
+    /// review window, in one call. Delivery can run ahead of
+    /// settlement, so the payer may face several windows at once;
+    /// this keeps the protective action as cheap as the batch
+    /// submission it answers. Milestones whose window already ended
+    /// are skipped, and the call reverts if none could be disputed.
+    pub fn dispute_all(env: Env) -> Result<Vec<u32>, Error> {
+        let mut job = Self::load(&env);
+        job.payer.require_auth();
+        let now = env.ledger().timestamp();
+        let mut disputed = Vec::new(&env);
+        for index in 0..job.milestones.len() {
+            let mut milestone = job.milestones.get_unchecked(index);
+            if milestone.state != MilestoneState::Submitted {
+                continue;
+            }
+            let window_ends = milestone
+                .submitted_at
+                .checked_add(job.review_window)
+                .ok_or(Error::BadWindow)?;
+            if now < window_ends {
+                milestone.state = MilestoneState::Disputed;
+                job.milestones.set(index, milestone);
+                disputed.push_back(index);
+            }
+        }
+        if disputed.is_empty() {
+            return Err(Error::WrongState);
+        }
+        Self::save(&env, &job);
+        env.events()
+            .publish((symbol_short!("disputed"),), disputed.clone());
+        Ok(disputed)
+    }
+
     /// Settle a disputed milestone. Both parties must sign the same
     /// split; `freelancer_bps` is the freelancer's share in basis
     /// points (10_000 means everything). Rounding dust goes to the
@@ -430,7 +478,7 @@ impl TahapPay {
     /// their normal paths. Neither side can do this alone, so the
     /// payer cannot pull the escrow out from under work in progress
     /// and the freelancer cannot force an early refund.
-    pub fn cancel_pending(env: Env) -> Result<i128, Error> {
+    pub fn cancel_pending(env: Env, expected_refund: i128) -> Result<i128, Error> {
         let mut job = Self::load(&env);
         if !job.funded {
             return Err(Error::NotFunded);
@@ -452,6 +500,13 @@ impl TahapPay {
         if refund == 0 {
             return Err(Error::WrongState);
         }
+        // Both signatures bind this exact amount. If a milestone was
+        // submitted after the cancel was signed, the refund no longer
+        // matches what was agreed and the call reverts instead of
+        // executing a different outcome.
+        if refund != expected_refund {
+            return Err(Error::BadAmount);
+        }
         Self::save(&env, &job);
         Self::pay(&env, &job, &job.payer.clone(), refund)?;
         env.events()
@@ -466,7 +521,7 @@ impl TahapPay {
     /// this call. Both sides sign, and the recipient is part of what
     /// they sign: the contract cannot tell who sent stray tokens, so
     /// neither side gets to pocket them alone.
-    pub fn sweep_excess(env: Env, to: Address) -> Result<i128, Error> {
+    pub fn sweep_excess(env: Env, to: Address, expected_excess: i128) -> Result<i128, Error> {
         let job = Self::load(&env);
         if to == env.current_contract_address() || to == job.token {
             return Err(Error::DegenerateAddress);
@@ -492,6 +547,11 @@ impl TahapPay {
         if excess <= 0 {
             return Err(Error::WrongState);
         }
+        // Same binding as cancel: stray tokens that arrived after
+        // both sides signed are not swept under the old agreement.
+        if excess != expected_excess {
+            return Err(Error::BadAmount);
+        }
         Self::save(&env, &job);
         Self::pay(&env, &job, &to, excess)?;
         env.events()
@@ -514,13 +574,13 @@ impl TahapPay {
 
     fn save(env: &Env, job: &Job) {
         env.storage().instance().set(&DataKey::Job, job);
-        // Top the instance up to 500,000 ledgers, roughly a month,
-        // whenever a change finds it below 450,000. The high
-        // threshold means the month is measured from the last change,
-        // not from whenever the balance last crossed a low line.
+        // Top the instance up to 700,000 ledgers whenever a change
+        // finds it below 650,000, so at least about 650,000 ledgers
+        // (roughly five weeks) remain after the last change. That
+        // covers even the longest review window without a restore.
         env.storage()
             .instance()
-            .extend_ttl(450_000, 500_000);
+            .extend_ttl(650_000, 700_000);
     }
 
     fn milestone(job: &Job, index: u32) -> Result<Milestone, Error> {

@@ -17,6 +17,7 @@ import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import {
   rpc,
+  StrKey,
   Keypair,
   Contract,
   TransactionBuilder,
@@ -32,7 +33,21 @@ import {
   hash,
 } from "@stellar/stellar-sdk";
 
+const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
+if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 12)) {
+  throw new Error(`Node 22.12 or newer required, running ${process.versions.node}`);
+}
 const RPC_URL = process.env.RPC_URL ?? "https://soroban-testnet.stellar.org";
+{
+  const rpcUrl = new URL(RPC_URL);
+  const local = ["localhost", "127.0.0.1"].includes(rpcUrl.hostname);
+  if (rpcUrl.protocol !== "https:" && !local) {
+    throw new Error("RPC_URL must be https (or a local http server)");
+  }
+  if (rpcUrl.username || rpcUrl.password) {
+    throw new Error("RPC_URL must not carry credentials");
+  }
+}
 const PASSPHRASE = Networks.TESTNET;
 const server = new rpc.Server(RPC_URL, { timeout: 15000 });
 
@@ -62,6 +77,19 @@ function expectedCall(tx) {
     method: call.functionName.toString(),
     args: call.args.map((arg) => arg.toXdr("base64")),
   };
+}
+
+function subInvocationNames(invocation, names = []) {
+  for (const sub of invocation.subInvocations ?? []) {
+    const fn = sub.function;
+    names.push(
+      fn.type === "sorobanAuthorizedFunctionTypeContractFn"
+        ? fn.contractFn.functionName.toString()
+        : fn.type,
+    );
+    subInvocationNames(sub, names);
+  }
+  return names;
 }
 
 function checkAuthEntry(entry, expected, allowSubInvocations = false) {
@@ -94,6 +122,14 @@ function checkAuthEntry(entry, expected, allowSubInvocations = false) {
   // token transfer inside fund is a legitimate sub-invocation.
   if (!allowSubInvocations && invocation.subInvocations.length > 0) {
     throw new Error("refusing to sign auth entry with sub-invocations");
+  }
+  if (allowSubInvocations) {
+    // The only legitimate sub-invocation under a source-account
+    // entry in this demo is the token transfer inside fund.
+    const names = subInvocationNames(invocation);
+    if (names.length > 2 || names.some((name) => name !== "transfer")) {
+      throw new Error(`refusing to sign auth entry with sub-invocations: ${names}`);
+    }
   }
 }
 
@@ -133,11 +169,11 @@ function checkPrepared(tx, prepared) {
   const funcType = before.type === "invokeHostFunction" ? before.func.type : "";
   const maxFee =
     funcType === "hostFunctionTypeUploadContractWasm"
-      ? 1_000_000_000n // 100 XLM
+      ? 300_000_000n // 30 XLM
       : funcType === "hostFunctionTypeCreateContract" ||
           funcType === "hostFunctionTypeCreateContractV2"
         ? 500_000_000n // 50 XLM, deployment rents storage up front
-        : 100_000_000n; // 10 XLM for ordinary calls
+        : 50_000_000n; // 5 XLM for ordinary calls
   if (BigInt(prepared.fee) > maxFee) {
     throw new Error(`refusing to sign: prepared fee ${prepared.fee} over cap`);
   }
@@ -187,17 +223,24 @@ async function send(tx, signers) {
   if (header) {
     const scpValue =
       typeof header.scpValue === "function" ? header.scpValue() : header.scpValue;
-    const rawCloseTime = latest.closeTime ?? scpValue?.closeTime;
+    const rawCloseTime = scpValue?.closeTime;
     const closeTime = Number(
       typeof rawCloseTime === "function" ? rawCloseTime() : rawCloseTime,
     );
+    if (!Number.isFinite(closeTime)) {
+      throw new Error("refusing to sign: latest ledger close time unreadable");
+    }
     const nowSeconds = Math.floor(Date.now() / 1000);
     if (closeTime < nowSeconds - 300 || closeTime > nowSeconds + 60) {
       throw new Error("refusing to sign: latest ledger is not fresh");
     }
   }
+  const opFuncType = tx.operations[0]?.func?.type ?? "";
   for (const op of prepared.operations) {
     if (!op.auth) continue;
+    if (opFuncType === "hostFunctionTypeUploadContractWasm" && op.auth.length > 0) {
+      throw new Error("refusing to sign: auth entries on a wasm upload");
+    }
     if (op.auth.length > signers.length) {
       throw new Error("refusing to sign: too many auth entries");
     }
@@ -243,16 +286,17 @@ async function send(tx, signers) {
   if (sent.status === "ERROR") {
     throw new Error(`send failed: ${JSON.stringify(sent.errorResult)}`);
   }
-  if (sent.status === "TRY_AGAIN_LATER") {
-    throw new Error("send not accepted yet: TRY_AGAIN_LATER, run the demo again");
+  if (sent.status !== "PENDING") {
+    throw new Error(`send not accepted: status ${sent.status}, run the demo again`);
   }
   if (sent.hash !== expectedHash) {
     throw new Error(`refusing to believe send result: hash ${sent.hash} != ${expectedHash}`);
   }
   let result = await server.getTransaction(sent.hash);
-  for (let attempt = 0; result.status === "NOT_FOUND"; attempt++) {
-    if (attempt >= 60) {
-      throw new Error(`transaction ${sent.hash} not found after 60 seconds`);
+  const pollDeadline = Date.now() + 90_000;
+  while (result.status === "NOT_FOUND") {
+    if (Date.now() > pollDeadline) {
+      throw new Error(`transaction ${sent.hash} not found after 90 seconds`);
     }
     await new Promise((resolve) => setTimeout(resolve, 1000));
     result = await server.getTransaction(sent.hash);
@@ -263,6 +307,9 @@ async function send(tx, signers) {
   if (result.txHash && result.txHash !== expectedHash) {
     throw new Error("refusing to believe result: txHash mismatch");
   }
+  if (result.resultXdr?.result?.type !== "txSuccess") {
+    throw new Error("refusing to believe result: result code is not txSuccess");
+  }
   if (result.envelopeXdr) {
     const envelope =
       typeof result.envelopeXdr === "string"
@@ -271,6 +318,23 @@ async function send(tx, signers) {
     if (envelope !== prepared.toEnvelope().toXdr("base64")) {
       throw new Error("refusing to believe result: envelope mismatch");
     }
+  }
+  // Cross-check inclusion on Horizon, a second service. The RPC
+  // that accepted the envelope could echo it back with a fabricated
+  // success; Horizon agreeing on the hash, the success flag, and
+  // the exact envelope is much harder to fake.
+  const envelopeB64 = prepared.toEnvelope().toXdr("base64");
+  let horizon = null;
+  for (let attempt = 0; attempt < 15 && !horizon; attempt++) {
+    const res = await fetch(
+      `https://horizon-testnet.stellar.org/transactions/${expectedHash}`,
+      { signal: AbortSignal.timeout(15000) },
+    );
+    if (res.ok) horizon = await res.json();
+    else await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+  if (!horizon || horizon.successful !== true || horizon.envelope_xdr !== envelopeB64) {
+    throw new Error(`Horizon does not confirm transaction ${expectedHash}`);
   }
   return { hash: sent.hash, result };
 }
@@ -300,14 +364,26 @@ async function invoke(contractId, source, signers, method, ...args) {
 const wasm = readFileSync(
   new URL("../target/wasm32v1-none/release/tahappay.wasm", import.meta.url),
 );
-console.log("WASM hash: ", Buffer.from(hash(wasm)).toString("hex"));
+if (wasm.length < 1000 || wasm.subarray(0, 4).toString("latin1") !== "\0asm") {
+  throw new Error("tahappay.wasm does not look like a wasm module; rebuild it");
+}
+const wasmHashHex = Buffer.from(hash(wasm)).toString("hex");
+console.log("WASM hash: ", wasmHashHex);
+if (process.env.EXPECTED_WASM_HASH && process.env.EXPECTED_WASM_HASH !== wasmHashHex) {
+  throw new Error(`wasm hash ${wasmHashHex} != EXPECTED_WASM_HASH`);
+}
 
 console.log("Payer:     ", payer.publicKey());
 console.log("Freelancer:", freelancer.publicKey());
 await fundFromFriendbot(payer);
 await fundFromFriendbot(freelancer);
-await server.getAccount(payer.publicKey());
-await server.getAccount(freelancer.publicKey());
+for (const keypair of [payer, freelancer]) {
+  const entry = await server.getAccountEntry(keypair.publicKey());
+  const accountId = StrKey.encodeEd25519PublicKey(entry.accountId.ed25519.value);
+  if (accountId !== keypair.publicKey() || BigInt(entry.balance) < 1_000_000_000n) {
+    throw new Error(`friendbot account ${keypair.publicKey()} not funded as expected`);
+  }
+}
 console.log("Both accounts funded from friendbot and visible on testnet.");
 
 // Upload the contract code.
@@ -341,6 +417,7 @@ const deployTx = await buildTx(
       ]),
       nativeToScVal(3600n, { type: "u64" }),
       nativeToScVal(BigInt(deadline), { type: "u64" }),
+      nativeToScVal(BigInt(deadline), { type: "u64" }),
     ],
   }),
 );
@@ -348,6 +425,23 @@ const { hash: deployHash, result: deployResult } = await send(deployTx, [
   payer,
 ]);
 const contractId = Address.fromScVal(deployResult.returnValue).toString();
+// The contract id is determined by the deployer, the salt in the
+// operation we built, and the network. Derive it locally and refuse
+// to fund whatever address a hostile RPC claims was deployed.
+{
+  const preimage = deployTx.operations[0].func.createContractV2.contractIdPreimage;
+  const networkId = hash(Buffer.from(PASSPHRASE));
+  const derived = StrKey.encodeContract(
+    hash(
+      xdr.HashIdPreimage.envelopeTypeContractId(
+        new xdr.HashIdPreimageContractId({ networkId, contractIdPreimage: preimage }),
+      ).toXdr(),
+    ),
+  );
+  if (derived !== contractId) {
+    throw new Error(`deployed contract ${contractId} != locally derived ${derived}`);
+  }
+}
 console.log("Contract:  ", contractId);
 console.log("Deploy tx: ", deployHash);
 
@@ -400,6 +494,18 @@ await invoke(
 );
 
 const job = await invoke(contractId, payer, [payer], "get_job");
+if (
+  job.payer !== payer.publicKey() ||
+  job.freelancer !== freelancer.publicKey() ||
+  job.token !== nativeToken.toString() ||
+  BigInt(job.total) !== 100_000_000n ||
+  job.funded !== true ||
+  job.milestones.length !== 2 ||
+  BigInt(job.milestones[0].amount) !== 30_000_000n ||
+  BigInt(job.milestones[1].amount) !== 70_000_000n
+) {
+  throw new Error("final job fields do not match the demo terms");
+}
 const states = job.milestones.map((m) => Number(m.state));
 if (states[0] !== 3 || states[1] !== 4) {
   throw new Error(`unexpected final milestone states: ${states.join(",")}`);

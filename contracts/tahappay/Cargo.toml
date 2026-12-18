@@ -2,6 +2,10 @@
 name = "tahappay"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
+description = "Milestone escrow for freelance work on Stellar."
+repository = "https://github.com/adnankusuma/tahappay"
+publish = false
 
 [lib]
 crate-type = ["cdylib", "rlib"]

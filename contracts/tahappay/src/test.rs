@@ -39,6 +39,7 @@ fn setup(amounts: &[i128], review_window: u64, deadline_offset: u64) -> Setup {
             amounts_vec,
             review_window,
             1_000_000 + deadline_offset,
+            1_000_000 + deadline_offset,
         ),
     );
     Setup {
@@ -268,6 +269,7 @@ fn constructor_rejects_nonsense() {
             Vec::from_array(&env, [100]),
             3600u64,
             2_000_000u64,
+            2_000_000u64,
         ),
     )));
     assert!(result.is_err());
@@ -281,6 +283,7 @@ fn constructor_rejects_nonsense() {
             token.clone(),
             Vec::from_array(&env, [0]),
             3600u64,
+            2_000_000u64,
             2_000_000u64,
         ),
     )));
@@ -296,6 +299,7 @@ fn constructor_rejects_nonsense() {
             Vec::from_array(&env, [100]),
             10u64,
             2_000_000u64,
+            2_000_000u64,
         ),
     )));
     assert!(result.is_err());
@@ -309,6 +313,7 @@ fn constructor_rejects_nonsense() {
             token.clone(),
             Vec::from_array(&env, [100]),
             3600u64,
+            999_999u64,
             999_999u64,
         ),
     )));
@@ -324,6 +329,7 @@ fn constructor_rejects_nonsense() {
             token,
             Vec::from_array(&env, [100]),
             3600u64,
+            1_000_000_000_000u64,
             1_000_000_000_000u64,
         ),
     )));
@@ -409,8 +415,8 @@ fn calls_without_the_right_signature_fail() {
     assert!(client.try_resolve(&0, &5000).is_err());
     assert!(client.try_reclaim_unsubmitted().is_err());
     assert!(client.try_submit_proof(&0, &hash(&setup.env, 25)).is_err());
-    assert!(client.try_sweep_excess(&setup.payer.clone()).is_err());
-    assert!(client.try_cancel_pending().is_err());
+    assert!(client.try_sweep_excess(&setup.payer.clone(), &1).is_err());
+    assert!(client.try_cancel_pending(&700).is_err());
     assert_eq!(balance(&setup, &setup.contract), 500);
 
     // Funding without the payer signature fails too.
@@ -447,6 +453,7 @@ fn constructor_rejects_degenerate_addresses() {
                     Vec::from_array(&env, [100]),
                     3600u64,
                     2_000_000u64,
+                    2_000_000u64,
                 ),
             )
         }));
@@ -482,16 +489,16 @@ fn stray_tokens_can_be_swept_but_escrow_cannot() {
     // Tokens that arrive before funding are not part of the job.
     mint.mint(&setup.contract, &250);
     let payer_before = balance(&setup, &setup.payer);
-    assert_eq!(client.sweep_excess(&setup.payer.clone()), 250);
+    assert_eq!(client.sweep_excess(&setup.payer.clone(), &250), 250);
     assert_eq!(balance(&setup, &setup.payer), payer_before + 250);
 
     client.fund();
     // Nothing above the open milestones, so nothing to sweep.
-    assert_eq!(client.try_sweep_excess(&setup.payer.clone()), Err(Ok(Error::WrongState)));
+    assert_eq!(client.try_sweep_excess(&setup.payer.clone(), &1), Err(Ok(Error::WrongState)));
 
     mint.mint(&setup.contract, &100);
     client.submit_proof(&0, &hash(&setup.env, 33));
-    assert_eq!(client.sweep_excess(&setup.payer.clone()), 100);
+    assert_eq!(client.sweep_excess(&setup.payer.clone(), &100), 100);
     // Milestone money is untouched by the sweep.
     assert_eq!(balance(&setup, &setup.contract), 1000);
     client.approve(&0);
@@ -534,7 +541,7 @@ fn both_sides_can_cancel_pending_milestones_early() {
     // Only the pending milestone comes back; the submitted one keeps
     // its normal path.
     let payer_before = balance(&setup, &setup.payer);
-    assert_eq!(client.cancel_pending(), 700);
+    assert_eq!(client.cancel_pending(&700), 700);
     assert_eq!(balance(&setup, &setup.payer), payer_before + 700);
     assert_eq!(
         client.try_submit_proof(&1, &hash(&setup.env, 44)),
@@ -543,7 +550,7 @@ fn both_sides_can_cancel_pending_milestones_early() {
     client.approve(&0);
     assert_eq!(balance(&setup, &setup.freelancer), 300);
     assert_eq!(balance(&setup, &setup.contract), 0);
-    assert_eq!(client.try_cancel_pending(), Err(Ok(Error::WrongState)));
+    assert_eq!(client.try_cancel_pending(&700), Err(Ok(Error::WrongState)));
 }
 
 #[test]
@@ -604,6 +611,7 @@ fn constructor_needs_payer_signature_and_a_real_token() {
                 Vec::from_array(&env, [100]),
                 3600u64,
                 2_000_000u64,
+                2_000_000u64,
             ),
         )
     }));
@@ -626,6 +634,7 @@ fn constructor_needs_payer_signature_and_a_real_token() {
                 ghost_token,
                 Vec::from_array(&env2, [100]),
                 3600u64,
+                2_000_000u64,
                 2_000_000u64,
             ),
         )
@@ -699,6 +708,7 @@ fn payout_that_does_not_move_the_exact_amount_reverts() {
             Vec::from_array(&env, [500i128, 500]),
             3600u64,
             1_086_400u64,
+            1_086_400u64,
         ),
     );
     let client = TahapPayClient::new(&env, &contract);
@@ -720,4 +730,135 @@ fn payout_that_does_not_move_the_exact_amount_reverts() {
     fee.set_mode(&0);
     client.approve(&0);
     assert_eq!(fee.balance(&freelancer), 500);
+}
+
+
+#[test]
+fn cancel_and_sweep_bind_the_signed_amount() {
+    // Cancel signed for 1000 of pending milestones; a submission
+    // landing first changes the refund, so the stale cancel reverts.
+    let setup = setup(&[300, 700], 3600, 86_400);
+    let client = client(&setup);
+    client.fund();
+    client.submit_proof(&0, &hash(&setup.env, 51));
+    assert_eq!(client.try_cancel_pending(&1000), Err(Ok(Error::BadAmount)));
+    assert_eq!(client.cancel_pending(&700), 700);
+
+    // Sweep signed for 100 of excess; more stray tokens arriving
+    // first make the stale sweep revert instead of sweeping extra.
+    let setup2 = crate::test::setup(&[500], 3600, 86_400);
+    let client2 = crate::test::client(&setup2);
+    let mint = token::StellarAssetClient::new(&setup2.env, &setup2.token);
+    client2.fund();
+    mint.mint(&setup2.contract, &100);
+    mint.mint(&setup2.contract, &50);
+    assert_eq!(
+        client2.try_sweep_excess(&setup2.payer.clone(), &100),
+        Err(Ok(Error::BadAmount))
+    );
+    assert_eq!(client2.sweep_excess(&setup2.freelancer.clone(), &150), 150);
+    assert_eq!(balance(&setup2, &setup2.freelancer), 150);
+    // The contract and the token cannot be the sweep recipient.
+    mint.mint(&setup2.contract, &10);
+    assert_eq!(
+        client2.try_sweep_excess(&setup2.contract.clone(), &10),
+        Err(Ok(Error::DegenerateAddress))
+    );
+    assert_eq!(
+        client2.try_sweep_excess(&setup2.token.clone(), &10),
+        Err(Ok(Error::DegenerateAddress))
+    );
+}
+
+#[test]
+fn dispute_all_freezes_every_open_window_at_once() {
+    let setup = setup(&[100, 200, 300], 3600, 86_400);
+    let client = client(&setup);
+    client.fund();
+    client.submit_proof(&0, &hash(&setup.env, 52));
+    client.submit_proof(&1, &hash(&setup.env, 53));
+    client.submit_proof(&2, &hash(&setup.env, 54));
+    let disputed = client.dispute_all();
+    assert_eq!(disputed.len(), 3);
+    advance(&setup.env, 7200);
+    for index in 0..3 {
+        assert_eq!(
+            client.try_claim_after_window(&index),
+            Err(Ok(Error::WrongState))
+        );
+    }
+    // Nothing left inside a window to dispute.
+    assert_eq!(client.try_dispute_all(), Err(Ok(Error::WrongState)));
+}
+
+#[test]
+fn funding_after_the_fund_by_time_is_rejected() {
+    // Deadline a day out, but funding was only agreed for one hour.
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().with_mut(|ledger| ledger.timestamp = 1_000_000);
+    let payer = Address::generate(&env);
+    let freelancer = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = env
+        .register_stellar_asset_contract_v2(token_admin)
+        .address();
+    token::StellarAssetClient::new(&env, &token).mint(&payer, &10_000);
+    let contract = env.register(
+        TahapPay,
+        (
+            payer,
+            freelancer,
+            token,
+            Vec::from_array(&env, [500i128]),
+            3600u64,
+            1_086_400u64,
+            1_003_600u64,
+        ),
+    );
+    let client = TahapPayClient::new(&env, &contract);
+    advance(&env, 3600);
+    assert_eq!(client.try_fund(), Err(Ok(Error::DeadlinePassed)));
+}
+
+#[test]
+fn one_of_two_signatures_is_not_enough() {
+    use soroban_sdk::testutils::{MockAuth, MockAuthInvoke};
+    use soroban_sdk::IntoVal;
+
+    let setup = setup(&[300, 700], 3600, 86_400);
+    let client = client(&setup);
+    client.fund();
+    client.submit_proof(&0, &hash(&setup.env, 55));
+    client.dispute(&0);
+
+    // Only the payer authorizes resolve: the freelancer signature is
+    // missing, so the call fails and nothing moves.
+    setup.env.mock_auths(&[MockAuth {
+        address: &setup.payer,
+        invoke: &MockAuthInvoke {
+            contract: &setup.contract,
+            fn_name: "resolve",
+            args: Vec::from_array(
+                &setup.env,
+                [0u32.into_val(&setup.env), 6000u32.into_val(&setup.env)],
+            ),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(client.try_resolve(&0, &6000).is_err());
+    assert_eq!(balance(&setup, &setup.contract), 1000);
+
+    // Only the freelancer authorizes cancel: same result.
+    setup.env.mock_auths(&[MockAuth {
+        address: &setup.freelancer,
+        invoke: &MockAuthInvoke {
+            contract: &setup.contract,
+            fn_name: "cancel_pending",
+            args: Vec::from_array(&setup.env, [700i128.into_val(&setup.env)]),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(client.try_cancel_pending(&700).is_err());
+    assert_eq!(balance(&setup, &setup.contract), 1000);
 }
