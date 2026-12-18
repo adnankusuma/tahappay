@@ -84,7 +84,7 @@ and the web page server, and bash for the shell demo. Dependency versions are lo
 cargo test --locked
 ```
 
-Forty-one tests cover the happy path, the silent-payer claim at the exact
+Forty-two tests cover the happy path, the silent-payer claim at the exact
 second the window ends, disputes, a dispute arriving after the
 review window has closed, submitting before the job is funded, a
 bad milestone index and a split above 10,000 basis points,
@@ -311,16 +311,16 @@ truncating the answer.
 
 A run from 18 December 2026, if you would rather inspect than deploy:
 
-- Contract: `CBSGVMLNNFEVSYSLSRZBPUT2PPCUV2TLGSQFR2ZXKDRGNR3J2YSCTW77`
-- Deploy: `3f8999ad49b14332d85b32cf1c529241a4f6eb223f08845e2e2a93a203ee4704`
-- Fund: `3c5c16f45c89ac026a670b63992823b406e353737c05826ce8709f5736f4c6c3`
-- Submit milestone 1: `59c5e8f2b8a3fb696809d16f36057ce7ceeb51c62706594a0daae3bb4cb905b9`
-- Approve milestone 1: `7140a1378225cbd0dc7d6eea30f763da38298e97ed15daa7fb8f7d50f6f7354c`
-- Submit milestone 2: `202d7fa4457b6a777c3174026ccd4489e77112ebf3d9a2ef46c3111fea32160c`
-- Dispute milestone 2: `2e9cba0cb5545f1a1e4aa964b0a060d52ee312babe16bcf639f0a19cb7b37fe2`
-- Resolve 60/40: `e7037d68505819cccb2a5d42057a2697a61cb1551235dbab846ebc5dba8f956e`
+- Contract: `CDF3HEEE3MDBEZON3QOJRTYD6BXUKZZPG4DWZDSII5W6NHLIR57P3LVW`
+- Deploy: `e415eecda66bddaf8860e36ff013d64e0bcd361dafe9c600b083cd5858e540ec`
+- Fund: `225550ce9dbd33ee425ca022ea53849fb0a7907fba1c20726b56080675069725`
+- Submit milestone 1: `1ef14f791c5124d9cf74773c8fbb86378c70da597026e75c8a73f07422fc30a8`
+- Approve milestone 1: `88e51edcf9307116c2f62559e64c6b382a8a3ece8eeda160f384b63486deecb0`
+- Submit milestone 2: `c8e0fed3c6b8e04dd50f3509abfdd5011b276a1a976b4cb11547918a6974be71`
+- Dispute milestone 2: `25b0bfb9ac57dd91ce9ac5350753be1036f77fae1dadd9c4ef766849f623b05d`
+- Resolve 60/40: `a80bac15cbb43a7b2d26bd5b129a95e3a0762cb206d11cd64be73286fad13185`
 
-Contract wasm hash: `7a49c1f4558c7dad8ff79a716768d5d81acb94a74f85b578f524d810f7770832`. The web page refuses to
+Contract wasm hash: `b86e7db87c1d25397995b19acea188619bda682298bd14320906f83d38c0aabf`. The web page refuses to
 render a job whose contract code does not match this hash.
 
 Milestone 1 ended Released, milestone 2 ended Resolved, and the
@@ -348,7 +348,7 @@ read-only, and if the hosting allows response headers,
 meta content security policy cannot set it. No build step:
 
 ```bash
-python3 -m http.server --directory web 8000
+python3 -m http.server --bind 127.0.0.1 --directory web 8000
 ```
 
 ## Contract interface

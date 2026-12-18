@@ -1330,3 +1330,58 @@ fn sweep_token_rejects_token_equal_to_a_party_or_this_contract() {
     }
     assert_eq!(balance(&setup, &setup.contract), 500);
 }
+
+#[test]
+fn sweeps_reject_zero_recipient_and_zero_token() {
+    // A zero recipient can never move what it receives: nobody
+    // holds the zero account key and no contract sits at the zero
+    // contract id. Both sweeps refuse it in either address form,
+    // and sweep_token refuses a zero token outright instead of
+    // relying on the executable check to catch it later.
+    let setup = setup(&[500], 3600, 86_400);
+    let client = client(&setup);
+    client.fund();
+    let mint = token::StellarAssetClient::new(&setup.env, &setup.token);
+    mint.mint(&setup.contract, &100);
+    let other_admin = Address::generate(&setup.env);
+    let other = setup
+        .env
+        .register_stellar_asset_contract_v2(other_admin)
+        .address();
+    token::StellarAssetClient::new(&setup.env, &other).mint(&setup.contract, &77);
+
+    let zero_account = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+    let zero_contract = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
+    for zero in [zero_account, zero_contract] {
+        let zero_address = Address::from_str(&setup.env, zero);
+        assert_eq!(
+            client.try_sweep_excess(&zero_address, &100),
+            Err(Ok(Error::DegenerateAddress)),
+            "zero recipient {zero} for sweep_excess"
+        );
+        assert_eq!(
+            client.try_sweep_token(&other.clone(), &zero_address, &77, &77),
+            Err(Ok(Error::DegenerateAddress)),
+            "zero recipient {zero} for sweep_token"
+        );
+        assert_eq!(
+            client.try_sweep_token(&zero_address, &setup.payer.clone(), &1, &1),
+            Err(Ok(Error::DegenerateAddress)),
+            "zero token {zero} for sweep_token"
+        );
+    }
+
+    // Nothing moved, and the rejected attempts do not wedge the
+    // real sweeps.
+    assert_eq!(balance(&setup, &setup.contract), 600);
+    assert_eq!(
+        token::Client::new(&setup.env, &other).balance(&setup.contract),
+        77
+    );
+    assert_eq!(client.sweep_excess(&setup.payer.clone(), &100), 100);
+    assert_eq!(
+        client.sweep_token(&other.clone(), &setup.freelancer.clone(), &77, &77),
+        77
+    );
+    assert_eq!(balance(&setup, &setup.contract), 500);
+}

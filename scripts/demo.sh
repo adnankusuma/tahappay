@@ -51,6 +51,17 @@ set -euo pipefail
 unset TMPDIR GLOBIGNORE
 LC_ALL=C
 export LC_ALL
+# The inherited umask decides who else can write the files this
+# script and the build create. Under a loose umask the built
+# wasm could be writable by another local account between the
+# hash check below and the deploy that uploads it, which would
+# put different code on testnet than the hash that was checked.
+# New files here are owner-only. A core dump is refused the same
+# way: the CLI loads the payer and freelancer secret keys, and a
+# crash dump left in the working directory would carry them to
+# whoever can read that directory.
+umask 077
+ulimit -c 0
 # BASH_ENV names a file bash sources before the first line here,
 # and functions imported through the environment as BASH_FUNC_...
 # entries are defined before it too. Either one could redefine
@@ -221,17 +232,23 @@ unset path
 # byte-wise tr cannot name, so the filtering goes through
 # Python 3, which this script already needs. It reads a chunk
 # at a time, so a long stream is cleaned as it arrives rather
-# than loaded whole. Bytes that are not valid UTF-8 pass
-# through unchanged. Values the script acts on are
-# shape-checked separately.
+# than loaded whole. Bytes that are not valid UTF-8 do not pass
+# through: a lone byte in the C1 range is a control character
+# to a terminal that reads it that way, and the decoder hands
+# such bytes back as surrogates, which the filter below turns
+# into the replacement character instead of re-emitting the
+# raw byte. Values the script acts on are shape-checked
+# separately.
 clean_stream() {
   "$PYTHON3_BIN" -I -c '
 import codecs, sys
 decoder = codecs.getincrementaldecoder("utf-8")("surrogateescape")
 def kept(data):
     return "".join(
-        c for c in data
+        "\ufffd" if 0xDC80 <= ord(c) <= 0xDCFF else c
+        for c in data
         if c in "\t\n"
+        or 0xDC80 <= ord(c) <= 0xDCFF
         or not (
             ord(c) < 0x20
             or 0x7F <= ord(c) <= 0x9F
@@ -247,8 +264,7 @@ def kept(data):
             or 0x2066 <= ord(c) <= 0x206F
             or 0xFE00 <= ord(c) <= 0xFE0F
             or 0xFFF9 <= ord(c) <= 0xFFFB
-            or ord(c) == 0xE0001
-            or 0xE0020 <= ord(c) <= 0xE007F
+            or 0xE0000 <= ord(c) <= 0xE007F
             or 0xE0100 <= ord(c) <= 0xE01EF
             or 0x13430 <= ord(c) <= 0x1343F
             or 0x1BCA0 <= ord(c) <= 0x1BCA3
@@ -463,7 +479,7 @@ FREELANCER_IDENTITY="freelancer"
 # match it exactly before anything is deployed, so this script can
 # never put different code on testnet than the page and the README
 # describe.
-EXPECTED_WASM_HASH="7a49c1f4558c7dad8ff79a716768d5d81acb94a74f85b578f524d810f7770832"
+EXPECTED_WASM_HASH="b86e7db87c1d25397995b19acea188619bda682298bd14320906f83d38c0aabf"
 
 sha256() {
   if [ "$SHA256_MODE" = sum ]; then
@@ -518,12 +534,25 @@ run_stellar() {
   local work_dir out_file err_file out_fifo err_fifo
   local status sizes out_size err_size
   local head_out_pid head_err_pid wait_rounds
-  work_dir=$("$MKTEMP_BIN" -d)
+  # Several callers run this function inside a condition to keep
+  # the CLI status, and bash turns set -e off for the whole
+  # function body in that case. The setup steps therefore check
+  # their own status: a failed mktemp left to set -e would carry
+  # on with an empty work directory and answer paths at the
+  # filesystem root instead of stopping here.
+  if ! work_dir=$("$MKTEMP_BIN" -d) || [ -z "$work_dir" ]; then
+    echo "could not create a temporary directory; refusing" >&2
+    return 1
+  fi
   out_file="$work_dir/stdout"
   err_file="$work_dir/stderr"
   out_fifo="$work_dir/stdout.pipe"
   err_fifo="$work_dir/stderr.pipe"
-  "$MKFIFO_BIN" "$out_fifo" "$err_fifo"
+  if ! "$MKFIFO_BIN" "$out_fifo" "$err_fifo"; then
+    echo "could not create the output pipes; refusing" >&2
+    "$RM_BIN" -rf "$work_dir"
+    return 1
+  fi
   "$HEAD_BIN" -c $((OUTPUT_LIMIT + 1)) < "$out_fifo" > "$out_file" &
   head_out_pid=$!
   "$HEAD_BIN" -c $((OUTPUT_LIMIT + 1)) < "$err_fifo" > "$err_file" &
@@ -578,11 +607,34 @@ run_stellar() {
   done
   wait "$head_out_pid" 2>/dev/null || true
   wait "$head_err_pid" 2>/dev/null || true
-  sizes=$("$PYTHON3_BIN" -I -c \
-    'import os, sys; print(os.path.getsize(sys.argv[1]), os.path.getsize(sys.argv[2]))' \
-    "$out_file" "$err_file")
+  # The size reading gets the same explicit check as the setup
+  # above. Left to set -e in a condition caller, a failed
+  # reading would leave both sizes empty, the cap comparison
+  # below would error and read as false, and an answer of any
+  # size would pass the cap it exists to enforce.
+  if ! sizes=$("$PYTHON3_BIN" -I -c \
+      'import os, sys; print(os.path.getsize(sys.argv[1]), os.path.getsize(sys.argv[2]))' \
+      "$out_file" "$err_file"); then
+    echo "could not measure the CLI output; refusing" >&2
+    "$RM_BIN" -rf "$work_dir"
+    return 1
+  fi
   out_size=${sizes%% *}
   err_size=${sizes##* }
+  case $out_size in
+    ''|*[!0-9]*)
+      echo "could not measure the CLI output; refusing" >&2
+      "$RM_BIN" -rf "$work_dir"
+      return 1
+      ;;
+  esac
+  case $err_size in
+    ''|*[!0-9]*)
+      echo "could not measure the CLI output; refusing" >&2
+      "$RM_BIN" -rf "$work_dir"
+      return 1
+      ;;
+  esac
   if [ "$out_size" -gt "$OUTPUT_LIMIT" ] || \
      [ "$err_size" -gt "$OUTPUT_LIMIT" ]; then
     echo "CLI output is larger than the $OUTPUT_LIMIT byte limit this demo will read; refusing" >&2

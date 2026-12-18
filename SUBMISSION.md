@@ -54,7 +54,7 @@ while the debit stays exact.
 ## It runs
 
 Testnet contract:
-CBSGVMLNNFEVSYSLSRZBPUT2PPCUV2TLGSQFR2ZXKDRGNR3J2YSCTW77
+CDF3HEEE3MDBEZON3QOJRTYD6BXUKZZPG4DWZDSII5W6NHLIR57P3LVW
 
 That job funded 10 XLM across two milestones. The first was submitted
 and approved. The second was submitted, disputed, and settled 60/40
@@ -74,7 +74,7 @@ Repository: https://github.com/adnankusuma/tahappay
 
 ## Testing
 
-Forty-one contract tests, all passing. They cover the happy path, the
+Forty-two contract tests, all passing. They cover the happy path, the
 silent-payer claim at the exact second the window ends, a dispute
 freezing both sides out, a dispute arriving after the review
 window has closed, submitting before the job is funded, a bad

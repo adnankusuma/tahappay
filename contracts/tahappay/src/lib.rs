@@ -595,7 +595,16 @@ impl TahapPay {
     /// neither side gets to pocket them alone.
     pub fn sweep_excess(env: Env, to: Address, expected_excess: i128) -> Result<i128, Error> {
         let job = Self::load(&env);
-        if to == env.current_contract_address() || to == job.token {
+        // The recipient may not be this contract, the token contract,
+        // or an all-zero address. Sending the excess to this contract
+        // rescues nothing, the token contract can never move what it
+        // receives, and nobody can sign for a zero account or deploy
+        // at a zero contract id, so the last two would turn a rescue
+        // into a permanent lock.
+        if Self::is_zero_address(&env, &to)
+            || to == env.current_contract_address()
+            || to == job.token
+        {
             return Err(Error::DegenerateAddress);
         }
         job.payer.require_auth();
@@ -652,8 +661,13 @@ impl TahapPay {
         // The stray token must be its own contract, exactly as the
         // job token must at creation: if it were the payer, the
         // freelancer, or this contract, its transfer callback could
-        // act with that party's authority during the sweep.
-        if token == job.token
+        // act with that party's authority during the sweep. Neither
+        // the token nor the recipient may be an all-zero address,
+        // for the same reason the constructor refuses them: a zero
+        // recipient can never move what it receives.
+        if Self::is_zero_address(&env, &token)
+            || Self::is_zero_address(&env, &to)
+            || token == job.token
             || token == job.payer
             || token == job.freelancer
             || token == env.current_contract_address()

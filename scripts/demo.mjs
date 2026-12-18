@@ -13,7 +13,7 @@
 // Do not copy that signing pattern to mainnet, and only point
 // RPC_URL at a server you trust.
 
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { join, sep } from "node:path";
@@ -49,7 +49,7 @@ import { join, sep } from "node:path";
 // untrusted is printed.
 function cleanForTerminal(text) {
   return String(text).replace(
-    /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u034f\u0600-\u0605\u061c\u06dd\u070f\u0890\u0891\u08e2\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb\u{E0001}\u{E0020}-\u{E007F}\u{E0100}-\u{E01EF}\u{110BD}\u{110CD}\u{13430}-\u{1343F}\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D182}]/gu,
+    /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u034f\u0600-\u0605\u061c\u06dd\u070f\u0890\u0891\u08e2\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}\u{110BD}\u{110CD}\u{13430}-\u{1343F}\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D182}]/gu,
     "",
   );
 }
@@ -232,6 +232,64 @@ if (!fileURLToPath(sdkUrl).startsWith(sdkPrefix)) {
     "refusing to run: @stellar/stellar-sdk resolves outside this repo's " +
       "node_modules; run npm ci and try again",
   );
+}
+// The same walk up parent directories applies to everything the
+// SDK itself imports, and to what those packages import in turn.
+// Checking the SDK entry alone would still load a dependency
+// planted or left behind in a parent directory when this repo's
+// copy of that one package is missing, at whatever version and
+// with whatever code that copy carries. So the whole dependency
+// tree is walked from the SDK package record before anything is
+// imported, and every package it names must sit, by its real
+// path so a link pointing out of the repo does not count, under
+// this repo's own node_modules, either nested under the package
+// that depends on it or at the top level, which are the two
+// places resolution looks before it leaves the repo.
+{
+  const modulesRoot = join(realpathSync(repoRoot), "node_modules") + sep;
+  const visited = new Set();
+  const queue = [join(repoRoot, "node_modules", "@stellar", "stellar-sdk")];
+  while (queue.length > 0) {
+    const packageDir = queue.pop();
+    let realDir;
+    let dependencies;
+    try {
+      realDir = realpathSync(packageDir);
+      dependencies =
+        JSON.parse(readFileSync(join(realDir, "package.json"), "utf8"))
+          .dependencies ?? {};
+      if (typeof dependencies !== "object" || Array.isArray(dependencies)) {
+        throw new Error("unreadable dependency list");
+      }
+    } catch {
+      throw new Error(
+        "refusing to run: the SDK install under this repo's " +
+          "node_modules is incomplete; run npm ci and try again",
+      );
+    }
+    if (!realDir.startsWith(modulesRoot)) {
+      throw new Error(
+        "refusing to run: an SDK dependency resolves outside this " +
+          "repo's node_modules; run npm ci and try again",
+      );
+    }
+    if (visited.has(realDir)) continue;
+    visited.add(realDir);
+    for (const name of Object.keys(dependencies)) {
+      const nested = join(realDir, "node_modules", name);
+      const topLevel = join(repoRoot, "node_modules", name);
+      if (existsSync(join(nested, "package.json"))) {
+        queue.push(nested);
+      } else if (existsSync(join(topLevel, "package.json"))) {
+        queue.push(topLevel);
+      } else {
+        throw new Error(
+          `refusing to run: ${name} is not installed under this ` +
+            "repo's node_modules; run npm ci and try again",
+        );
+      }
+    }
+  }
 }
 const {
   rpc,
@@ -429,6 +487,41 @@ function checkAuthEntry(entry, expected, allowSubInvocations = false) {
   }
 }
 
+// The deploy step is not a contract call, so it has no expected
+// call for the check above, and its source-account entry used to
+// pass unchecked on that account. The entry still rides on the
+// envelope signature, so its root has to be the exact creation
+// this script built, salt, wasm hash, and constructor arguments
+// included, and anything under that root is held to the same
+// native token transfer bound as a contract call entry. A root
+// naming some other call, or a creation with different
+// arguments, is not part of this demo.
+function checkCreateAuthEntry(entry, expectedCreate, expectedContractId) {
+  const { invocation } = inspectAuthEntry(entry);
+  const root = invocation.function;
+  if (
+    root.type !== "sorobanAuthorizedFunctionTypeCreateContractV2HostFn" ||
+    root.createContractV2HostFn?.toXdr?.("base64") !== expectedCreate
+  ) {
+    throw new Error("refusing to sign auth entry: root is not the deploy built here");
+  }
+  const subs = subInvocations(invocation);
+  // The constructor itself shows up as one sub-invocation on the
+  // contract being created, whose id is derived locally from the
+  // deployer, salt, and network in the exact creation above. That
+  // one call, plus native token transfers, is the whole legitimate
+  // set; a constructor call on any other contract is refused.
+  const legitimate = (sub) =>
+    (sub.name === "__constructor" && sub.contract === expectedContractId) ||
+    (sub.name === "transfer" && sub.contract === NATIVE_TOKEN_ID);
+  if (subs.length > 3 || subs.some((sub) => !legitimate(sub))) {
+    throw new Error(
+      `refusing to sign auth entry with sub-invocations: ` +
+        `${subs.map((s) => `${s.contract}.${JSON.stringify(String(s.name))}`)}`,
+    );
+  }
+}
+
 // The RPC prepares the transaction, but it does not get to change it.
 // Source, operation, and expiry must come back exactly as built, and
 // the fee is capped, so a hostile RPC cannot swap in a different
@@ -508,6 +601,20 @@ function checkPrepared(tx, prepared) {
   ) {
     throw new Error("refusing to sign: prepared resources over ceiling");
   }
+  // The resource fee declared in the same extension is a second
+  // fee number beside the transaction fee the cap above bounds,
+  // and it arrives from the simulation answer separately from
+  // the minimum the assembled fee was built from. The two must
+  // agree in the only way that matters: the declared resource
+  // fee sits inside the capped transaction fee, never above it,
+  // so no reading of the envelope charges more than the cap.
+  if (
+    typeof sorobanData.resourceFee !== "bigint" ||
+    sorobanData.resourceFee < 0n ||
+    sorobanData.resourceFee > BigInt(prepared.fee)
+  ) {
+    throw new Error("refusing to sign: prepared resource fee outside the fee");
+  }
   const beforeMax = tx.timeBounds?.maxTime ?? "0";
   const afterMax = prepared.timeBounds?.maxTime ?? "0";
   if (afterMax !== beforeMax) {
@@ -535,6 +642,23 @@ function checkPrepared(tx, prepared) {
 
 async function send(tx, signers) {
   const expected = expectedCall(tx);
+  const expectedCreate =
+    tx.operations[0]?.func?.type === "hostFunctionTypeCreateContractV2"
+      ? tx.operations[0].func.createContractV2.toXdr("base64")
+      : null;
+  const expectedContractId = expectedCreate
+    ? StrKey.encodeContract(
+        hash(
+          xdr.HashIdPreimage.envelopeTypeContractId(
+            new xdr.HashIdPreimageContractId({
+              networkId: hash(Buffer.from(PASSPHRASE)),
+              contractIdPreimage:
+                tx.operations[0].func.createContractV2.contractIdPreimage,
+            }),
+          ).toXdr(),
+        ),
+      )
+    : null;
   // Simulate and assemble here instead of through the SDK prepare
   // helper, which does exactly those two steps and throws the
   // simulation answer away. The answer carries the latest ledger
@@ -649,8 +773,17 @@ async function send(tx, signers) {
       }
       if (!address) {
         // Source-account entry: nothing to sign separately, but its
-        // root invocation still has to be the call we asked for.
-        if (expected) checkAuthEntry(entry, expected, true);
+        // root invocation still has to be the call we asked for,
+        // or, on the deploy step, the exact creation built here.
+        // Anything else has no expected shape in this demo and is
+        // refused rather than waved through unchecked.
+        if (expected) {
+          checkAuthEntry(entry, expected, true);
+        } else if (expectedCreate) {
+          checkCreateAuthEntry(entry, expectedCreate, expectedContractId);
+        } else {
+          throw new Error("refusing to sign auth entry: no expected call");
+        }
         continue;
       }
       if (seen.has(address)) {
@@ -682,7 +815,14 @@ async function send(tx, signers) {
   if (sent.status === "ERROR") {
     throw new Error(`send failed: ${JSON.stringify(sent.errorResult)}`);
   }
-  if (sent.status !== "PENDING") {
+  // DUPLICATE means this exact envelope is already in the
+  // network queue, which can happen when the first submission
+  // reached a node before its answer came back. It is not a
+  // failure, and telling the reader to run the demo again would
+  // abandon a transaction that may still land and move funds.
+  // It is polled like PENDING; the hash check below and the
+  // Horizon confirmation after it decide whether it landed.
+  if (sent.status !== "PENDING" && sent.status !== "DUPLICATE") {
     throw new Error(`send not accepted: status ${JSON.stringify(String(sent.status))}, run the demo again`);
   }
   if (sent.hash !== expectedHash) {
@@ -847,7 +987,7 @@ console.log("WASM hash: ", wasmHashHex);
 // web page. There is no environment override: a variable that can
 // replace the expected hash would let a stale or swapped artifact
 // deploy under a check that looks like it passed.
-const PINNED_WASM_HASH = "7a49c1f4558c7dad8ff79a716768d5d81acb94a74f85b578f524d810f7770832";
+const PINNED_WASM_HASH = "b86e7db87c1d25397995b19acea188619bda682298bd14320906f83d38c0aabf";
 if (PINNED_WASM_HASH !== wasmHashHex) {
   throw new Error(
     `wasm hash ${wasmHashHex} != pinned ${PINNED_WASM_HASH}; rebuild with stellar contract build --locked`,

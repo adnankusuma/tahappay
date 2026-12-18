@@ -14,6 +14,7 @@
   const input = document.getElementById("contract-id");
   const button = document.getElementById("lookup-button");
   const result = document.getElementById("result");
+  const RPC_URL = "https://soroban-testnet.stellar.org";
 
   // Every export this page uses has to be there, not just rpc. A
   // bundle that loads halfway would otherwise fail inside a
@@ -73,10 +74,28 @@
       // produces it. A hash function that answers anything else
       // would wave through a ledger header that does not match
       // the record carrying it.
-      return typeof hash === "function" &&
-        [...hash(new Uint8Array(0))]
-          .map((b) => b.toString(16).padStart(2, "0")).join("") ===
-        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+      if (typeof hash !== "function" ||
+          [...hash(new Uint8Array(0))]
+            .map((b) => b.toString(16).padStart(2, "0")).join("") !==
+          "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") {
+        return false;
+      }
+      // The lookup bounds every RPC answer through the client
+      // defaults on the server object, the same defaults the
+      // JavaScript demo sets: no redirects, and a size cap the
+      // client enforces while the answer arrives. A bundle whose
+      // server carries no such defaults, or does not keep the
+      // values set on them, cannot bound its answers, so it is
+      // the same half-loaded bundle as one missing an export.
+      const probeServer = new rpc.Server(RPC_URL, { timeout: 15000 });
+      if (!probeServer.httpClient?.defaults ||
+          typeof probeServer.httpClient.defaults !== "object") {
+        return false;
+      }
+      probeServer.httpClient.defaults.maxRedirects = 0;
+      probeServer.httpClient.defaults.maxContentLength = 1_000_000;
+      return probeServer.httpClient.defaults.maxRedirects === 0 &&
+        probeServer.httpClient.defaults.maxContentLength === 1_000_000;
     } catch {
       return false;
     }
@@ -125,7 +144,6 @@
     throw new Error("bundled Stellar SDK missing");
   }
 
-  const RPC_URL = "https://soroban-testnet.stellar.org";
   // The latest ledger sequence and close time are read from
   // Horizon, not from the RPC getLatestLedger call. That reply
   // carries the whole ledger metadata and can run past a
@@ -139,7 +157,7 @@
   // The wasm hash of the TahapPay contract this page knows how to
   // read, as published in the README. A look-alike contract that
   // returns a perfect job shape but runs different code is refused.
-  const EXPECTED_WASM_HASH = "7a49c1f4558c7dad8ff79a716768d5d81acb94a74f85b578f524d810f7770832";
+  const EXPECTED_WASM_HASH = "b86e7db87c1d25397995b19acea188619bda682298bd14320906f83d38c0aabf";
   // A well-known unfunded account works as the simulation source; the
   // call is read-only and never submitted.
   const SIM_SOURCE = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
@@ -635,6 +653,18 @@
     result.replaceChildren(el("p", "Reading from testnet\u2026"));
     try {
       const server = new rpc.Server(RPC_URL, { timeout: 15000 });
+      // The RPC endpoint named here is the one that answers. A
+      // redirect would hand the readings to a different server,
+      // so the client follows none. The answer size is capped
+      // through the same defaults: every answer this page reads
+      // is one instance entry or a simulation of get_job or
+      // balance, all far below a megabyte, so a server streaming
+      // more than that is not answering the question that was
+      // asked and the client stops reading instead of buffering
+      // whatever arrives. The Horizon read below already carries
+      // the same two bounds; the RPC reads now match it.
+      server.httpClient.defaults.maxRedirects = 0;
+      server.httpClient.defaults.maxContentLength = 1_000_000;
       const instanceKey = xdr.LedgerKey.contractData(
         new xdr.LedgerKeyContractData({
           contract: Address.fromString(contractId).toScAddress(),
@@ -877,10 +907,17 @@
     } catch (err) {
       if (seq !== lookupSeq) return;
       console.error(err);
+      // An answer over the size cap surfaces from the SDK HTTP
+      // stack as a raw library message. Name what happened in
+      // plain words instead, the same way the JavaScript demo
+      // reports it.
       showError(err.userMessage ??
-        "Could not read that job. The connection or the RPC service " +
-        "may have failed; check your connection and try again. " +
-        "If it keeps failing, check the contract id as well.");
+        (String(err?.message ?? err ?? "").includes("maxContentLength")
+          ? "The RPC answer was larger than the 1000000 byte limit " +
+            "this page will read, so the lookup stopped. Try again."
+          : "Could not read that job. The connection or the RPC service " +
+            "may have failed; check your connection and try again. " +
+            "If it keeps failing, check the contract id as well."));
     } finally {
       if (seq === lookupSeq) {
         button.disabled = false;

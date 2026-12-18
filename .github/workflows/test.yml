@@ -87,7 +87,7 @@ jobs:
       # produced by a macro from outside the Rust sources in
       # this repo, since no ignore token is written here. The
       # run itself must then pass.
-      - name: Contract tests, at least 41 listed and passing
+      - name: Contract tests, at least 42 listed and passing
         run: |
           python3 - <<'PY'
           import os, re, sys, tomllib
@@ -123,7 +123,7 @@ jobs:
           PY
           listed=$(cargo test --locked -- --list | grep -c ': test$')
           echo "tests listed: $listed"
-          test "$listed" -ge 41
+          test "$listed" -ge 42
           cargo test --locked
 
   # Verification runs in its own job on a fresh checkout. It never
@@ -185,7 +185,13 @@ jobs:
       # and the package scripts are pinned the same way, so a
       # drifted channel, target list, or script string fails
       # here instead of quietly changing what CI and the demo
-      # run.
+      # run. The manifest fields the docs state are pinned with
+      # them: the Node range, the exact SDK version, the private
+      # and module flags, the workspace member, the release
+      # overflow and panic settings, and the exact Soroban SDK
+      # version in both dependency tables, so none of them can
+      # drift away from the README while the lockfiles still
+      # resolve to the old versions.
       - name: Guard files carry their settings
         run: |
           printf 'engine-strict=true\nignore-scripts=true\n' | cmp - .npmrc
@@ -195,12 +201,39 @@ jobs:
           printf '[toolchain]\nchannel = "1.100.1"\ntargets = ["wasm32v1-none"]\n' \
             | cmp - rust-toolchain.toml
           python3 -c '
-          import json, sys
-          scripts = json.load(open("package.json")).get("scripts")
-          expected = {"demo": "node scripts/demo.mjs", "test": "cargo test --locked"}
-          if scripts != expected:
-              print("package.json scripts drifted:", scripts, file=sys.stderr)
-              sys.exit(1)
+          import json, sys, tomllib
+          pkg = json.load(open("package.json"))
+          checks = [
+              (pkg.get("scripts"),
+               {"demo": "node scripts/demo.mjs", "test": "cargo test --locked"}),
+              (pkg.get("private"), True),
+              (pkg.get("type"), "module"),
+              (pkg.get("license"), "MIT"),
+              (pkg.get("engines"), {"node": ">=22.12.0 <23 || >=24"}),
+              (pkg.get("dependencies"), {"@stellar/stellar-sdk": "17.5.0"}),
+          ]
+          workspace = tomllib.load(open("Cargo.toml", "rb"))
+          checks += [
+              (workspace.get("workspace", {}).get("members"),
+               ["contracts/tahappay"]),
+              (workspace.get("profile", {}).get("release", {}).get("overflow-checks"),
+               True),
+              (workspace.get("profile", {}).get("release", {}).get("panic"),
+               "abort"),
+          ]
+          contract = tomllib.load(open("contracts/tahappay/Cargo.toml", "rb"))
+          checks += [
+              (contract.get("package", {}).get("publish"), False),
+              (contract.get("package", {}).get("license"), "MIT"),
+              (contract.get("dependencies", {}).get("soroban-sdk"), "=25.3.2"),
+              (contract.get("dev-dependencies", {}).get("soroban-sdk", {}).get("version"),
+               "=25.3.2"),
+          ]
+          for got, expected in checks:
+              if got != expected:
+                  print("manifest field drifted:", got, "expected", expected,
+                        file=sys.stderr)
+                  sys.exit(1)
           '
       - run: npm ci --ignore-scripts
       # The vendored browser bundle must be the exact dist file of
@@ -252,7 +285,7 @@ jobs:
           readme=$(sed -n 's/^- Contract: `\([A-Z2-7]\{56\}\)`.*/\1/p' README.md)
           submission=$(sed -n 's/^\([A-Z2-7]\{56\}\)$/\1/p' SUBMISSION.md)
           web=$(sed -n 's/.*value="\([A-Z2-7]\{56\}\)".*/\1/p' web/index.html)
-          pinned=CBSGVMLNNFEVSYSLSRZBPUT2PPCUV2TLGSQFR2ZXKDRGNR3J2YSCTW77
+          pinned=CDF3HEEE3MDBEZON3QOJRTYD6BXUKZZPG4DWZDSII5W6NHLIR57P3LVW
           echo "README:        $readme"
           echo "SUBMISSION.md: $submission"
           echo "web prefill:   $web"
@@ -266,12 +299,27 @@ jobs:
       # the artifact against the published wasm hash. This is what
       # keeps the pin honest: the code in the repo must produce
       # exactly the contract the README and the web page describe.
+      # The fetch stays on https through every redirect and is
+      # time bounded, so a downgrade redirect or a stalled server
+      # fails this step instead of hanging it, and the installed
+      # binary must report the recorded version, not merely print
+      # one for the log.
       - name: Install Stellar CLI 30.1.0
         run: |
-          curl -sSfL -o /tmp/stellar-cli.tar.gz https://github.com/stellar/stellar-cli/releases/download/v30.1.0/stellar-cli-30.1.0-x86_64-unknown-linux-gnu.tar.gz
+          curl -sSfL --proto '=https' --proto-redir '=https' \
+            --connect-timeout 15 --max-time 120 \
+            -o /tmp/stellar-cli.tar.gz https://github.com/stellar/stellar-cli/releases/download/v30.1.0/stellar-cli-30.1.0-x86_64-unknown-linux-gnu.tar.gz
           echo "3b63e324c205273d06bced9a629b8b797b39bd160c75badfc261cebf0fcba67b  /tmp/stellar-cli.tar.gz" | sha256sum -c -
           tar xzf /tmp/stellar-cli.tar.gz -C /tmp
-          /tmp/stellar --version
+          cli_version=$(/tmp/stellar --version)
+          printf '%s\n' "$cli_version"
+          case "$cli_version" in
+            *30.1.0*) ;;
+            *)
+              echo "Stellar CLI version is not 30.1.0: $cli_version" >&2
+              exit 1
+              ;;
+          esac
       # The build runs code from the checkout, build scripts
       # included. The runner file commands are how a step steers
       # the steps after it: GITHUB_ENV and GITHUB_PATH change the
