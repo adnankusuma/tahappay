@@ -130,6 +130,19 @@ impl TahapPay {
         {
             return Err(Error::DegenerateAddress);
         }
+        // The freelancer may not be a StellarAsset contract: it
+        // only ever moves its own asset and can never authorize a
+        // job call, so naming one would fund a job nobody can
+        // submit, claim, resolve, or cancel, with the deadline
+        // reclaim as the payer's only exit. An account that does
+        // not exist yet and an undeployed contract id are not
+        // refused here: the account can be funded and the contract
+        // deployed later, so the two sides still check the exact
+        // freelancer address before funding. The payer needs no
+        // matching check: deployment requires the payer signature.
+        if Self::is_stellar_asset(&freelancer) {
+            return Err(Error::DegenerateAddress);
+        }
         // The payer signs the terms at deployment, so nobody can create
         // a job that names someone else as the payer. The freelancer
         // still checks the token address and the funded flag before
@@ -596,14 +609,16 @@ impl TahapPay {
     pub fn sweep_excess(env: Env, to: Address, expected_excess: i128) -> Result<i128, Error> {
         let job = Self::load(&env);
         // The recipient may not be this contract, the token contract,
-        // or an all-zero address. Sending the excess to this contract
-        // rescues nothing, the token contract can never move what it
-        // receives, and nobody can sign for a zero account or deploy
-        // at a zero contract id, so the last two would turn a rescue
-        // into a permanent lock.
+        // an all-zero address, or another asset's StellarAsset
+        // contract. Sending the excess to this contract rescues
+        // nothing, a StellarAsset contract can never move a
+        // different asset it receives, and nobody can sign for a
+        // zero account or deploy at a zero contract id, so each of
+        // those would turn a rescue into a permanent lock.
         if Self::is_zero_address(&env, &to)
             || to == env.current_contract_address()
             || to == job.token
+            || Self::is_stellar_asset(&to)
         {
             return Err(Error::DegenerateAddress);
         }
@@ -674,6 +689,7 @@ impl TahapPay {
             || to == env.current_contract_address()
             || to == token
             || to == job.token
+            || Self::is_stellar_asset(&to)
         {
             return Err(Error::DegenerateAddress);
         }
@@ -702,6 +718,10 @@ impl TahapPay {
     /// the audit trail without an indexer.
     pub fn get_job(env: Env) -> Job {
         Self::load(&env)
+    }
+
+    fn is_stellar_asset(address: &Address) -> bool {
+        matches!(address.executable(), Some(Executable::StellarAsset))
     }
 
     fn is_zero_address(env: &Env, address: &Address) -> bool {

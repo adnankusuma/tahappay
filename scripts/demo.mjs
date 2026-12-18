@@ -49,7 +49,7 @@ import { join, sep } from "node:path";
 // untrusted is printed.
 function cleanForTerminal(text) {
   return String(text).replace(
-    /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u034f\u0600-\u0605\u061c\u06dd\u070f\u0890\u0891\u08e2\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}\u{110BD}\u{110CD}\u{13430}-\u{1343F}\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D182}]/gu,
+    /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u034f\u0600-\u0605\u061c\u06dd\u070f\u0890\u0891\u08e2\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufffb\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}\u{110BD}\u{110CD}\u{13430}-\u{1343F}\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D182}]/gu,
     "",
   );
 }
@@ -200,6 +200,14 @@ if (rpcUrl.protocol === "http:" && localRpc) {
   for (const name of [
     "http_proxy", "https_proxy", "all_proxy",
     "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+    // The HTTP stack under the SDK reads the npm_config_ family
+    // too, and npm itself sets those from the user npm proxy
+    // configuration when the demo runs through npm, so a proxy
+    // the six names above miss can still answer a plaintext
+    // local RPC in place of the local server.
+    "npm_config_proxy", "npm_config_http_proxy",
+    "npm_config_https_proxy", "NPM_CONFIG_PROXY",
+    "NPM_CONFIG_HTTP_PROXY", "NPM_CONFIG_HTTPS_PROXY",
   ]) {
     if (name in process.env) {
       throw new Error(
@@ -247,17 +255,41 @@ if (!fileURLToPath(sdkUrl).startsWith(sdkPrefix)) {
 // places resolution looks before it leaves the repo.
 {
   const modulesRoot = join(realpathSync(repoRoot), "node_modules") + sep;
+  // Presence under node_modules is not the locked install: a
+  // stale tree left by an older checkout, after a pull without
+  // npm ci, sits in the right directories at the wrong versions,
+  // and the redirect and size-cap behaviour this script relies
+  // on is a property of the locked SDK version. Every package
+  // in the walk must carry the version package-lock.json pins
+  // for its exact install path.
+  let lockedPackages;
+  try {
+    lockedPackages = JSON.parse(
+      readFileSync(join(repoRoot, "package-lock.json"), "utf8"),
+    ).packages;
+    if (!lockedPackages || typeof lockedPackages !== "object") {
+      throw new Error("unreadable lockfile");
+    }
+  } catch {
+    throw new Error(
+      "refusing to run: package-lock.json is unreadable; " +
+        "run npm ci and try again",
+    );
+  }
   const visited = new Set();
   const queue = [join(repoRoot, "node_modules", "@stellar", "stellar-sdk")];
   while (queue.length > 0) {
     const packageDir = queue.pop();
     let realDir;
     let dependencies;
+    let version;
     try {
       realDir = realpathSync(packageDir);
-      dependencies =
-        JSON.parse(readFileSync(join(realDir, "package.json"), "utf8"))
-          .dependencies ?? {};
+      const record = JSON.parse(
+        readFileSync(join(realDir, "package.json"), "utf8"),
+      );
+      dependencies = record.dependencies ?? {};
+      version = record.version;
       if (typeof dependencies !== "object" || Array.isArray(dependencies)) {
         throw new Error("unreadable dependency list");
       }
@@ -271,6 +303,17 @@ if (!fileURLToPath(sdkUrl).startsWith(sdkPrefix)) {
       throw new Error(
         "refusing to run: an SDK dependency resolves outside this " +
           "repo's node_modules; run npm ci and try again",
+      );
+    }
+    const lockKey = realDir
+      .slice(realpathSync(repoRoot).length + 1)
+      .split(sep)
+      .join("/");
+    if (lockedPackages[lockKey]?.version !== version) {
+      throw new Error(
+        "refusing to run: the SDK install under this repo's " +
+          "node_modules does not match package-lock.json; " +
+          "run npm ci and try again",
       );
     }
     if (visited.has(realDir)) continue;
@@ -795,10 +838,14 @@ async function send(tx, signers) {
         throw new Error(`refusing to sign: auth entry for unknown ${address}`);
       }
       checkAuthEntry(entry, expected);
+      // Twenty ledgers, about a hundred seconds: enough for the
+      // sixty-second envelope below, without leaving a signed
+      // authorization alive long past it for a server that held
+      // the envelope back to transplant into its own transaction.
       op.auth[i] = await authorizeEntry(
         entry,
         signer,
-        latestSequence + 100,
+        latestSequence + 20,
         PASSPHRASE,
       );
     }
@@ -987,7 +1034,7 @@ console.log("WASM hash: ", wasmHashHex);
 // web page. There is no environment override: a variable that can
 // replace the expected hash would let a stale or swapped artifact
 // deploy under a check that looks like it passed.
-const PINNED_WASM_HASH = "b86e7db87c1d25397995b19acea188619bda682298bd14320906f83d38c0aabf";
+const PINNED_WASM_HASH = "e5bf34861588e4b07af095490314549b49956f930a847aa00554adb13e36504f";
 if (PINNED_WASM_HASH !== wasmHashHex) {
   throw new Error(
     `wasm hash ${wasmHashHex} != pinned ${PINNED_WASM_HASH}; rebuild with stellar contract build --locked`,

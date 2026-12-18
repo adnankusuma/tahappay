@@ -109,7 +109,7 @@
   <div class="steps">
     <div class="step"><b>1. Fund.</b> The payer locks the full job amount in a Soroban contract, split into milestones.</div>
     <div class="step"><b>2. Deliver.</b> The freelancer submits the hash of the work. That starts the review window.</div>
-    <div class="step"><b>3. Approve, or stay silent.</b> Approval pays now. Silence pays when the window ends.</div>
+    <div class="step"><b>3. Approve, or stay silent.</b> Approval pays now. When the window ends in silence, the freelancer can claim without the payer.</div>
     <div class="step"><b>4. Dispute.</b> Inside the window the payer can freeze a milestone. It then only moves when both sides sign the same split.</div>
   </div>
 
@@ -117,7 +117,7 @@
   <div class="lookup">
     <label for="contract-id">Contract id (testnet)</label>
     <div class="row">
-      <input id="contract-id" placeholder="C..." value="CDF3HEEE3MDBEZON3QOJRTYD6BXUKZZPG4DWZDSII5W6NHLIR57P3LVW" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false">
+      <input id="contract-id" placeholder="C..." value="CC2YWMCEKNAMBJUI2PJ5KAKKBSO5I62PM6NSXBJZEIMPTVYNX652DS2R" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false">
       <button id="lookup-button" type="button" disabled>Read job</button>
     </div>
     <div id="result" aria-live="polite"><p>Loading the job lookup. If this message stays, JavaScript may be turned off or the page scripts did not load; turn JavaScript on, or reload the page to try again.</p></div>

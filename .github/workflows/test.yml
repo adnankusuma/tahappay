@@ -87,7 +87,7 @@ jobs:
       # produced by a macro from outside the Rust sources in
       # this repo, since no ignore token is written here. The
       # run itself must then pass.
-      - name: Contract tests, at least 42 listed and passing
+      - name: Contract tests, at least 44 listed and passing
         run: |
           python3 - <<'PY'
           import os, re, sys, tomllib
@@ -114,6 +114,42 @@ jobs:
                       if isinstance(package, dict) and "build" in package:
                           print("refusing package build key in", path, file=sys.stderr)
                           sys.exit(1)
+                      # A custom test, bench, example, or bin target
+                      # with harness = false is a plain program cargo
+                      # runs under cargo test: it can print fake
+                      # list lines for the count below and exit zero
+                      # for the run, clearing the threshold with the
+                      # real tests deleted. The auto-discovery and
+                      # lib test switches reshape which targets
+                      # exist the same way, a patch table can swap
+                      # a dependency for local code, and a test
+                      # profile can change how test code builds.
+                      # None of them belongs in these manifests, so
+                      # each is refused before anything compiles.
+                      for key in ("test", "bench", "example", "bin", "patch"):
+                          if key in manifest:
+                              print("refusing", key, "table in", path,
+                                    file=sys.stderr)
+                              sys.exit(1)
+                      if isinstance(package, dict):
+                          for key in ("autotests", "autobenches",
+                                      "autoexamples", "autobins"):
+                              if key in package:
+                                  print("refusing package", key, "in", path,
+                                        file=sys.stderr)
+                                  sys.exit(1)
+                      lib = manifest.get("lib")
+                      if isinstance(lib, dict):
+                          for key in ("test", "doctest", "harness"):
+                              if key in lib:
+                                  print("refusing lib", key, "in", path,
+                                        file=sys.stderr)
+                                  sys.exit(1)
+                      profile = manifest.get("profile")
+                      if isinstance(profile, dict) and "test" in profile:
+                          print("refusing profile test table in", path,
+                                file=sys.stderr)
+                          sys.exit(1)
                   if name.endswith(".rs"):
                       with open(path, "rb") as f:
                           text = f.read().decode("utf-8", "replace")
@@ -123,7 +159,7 @@ jobs:
           PY
           listed=$(cargo test --locked -- --list | grep -c ': test$')
           echo "tests listed: $listed"
-          test "$listed" -ge 42
+          test "$listed" -ge 44
           cargo test --locked
 
   # Verification runs in its own job on a fresh checkout. It never
@@ -285,7 +321,7 @@ jobs:
           readme=$(sed -n 's/^- Contract: `\([A-Z2-7]\{56\}\)`.*/\1/p' README.md)
           submission=$(sed -n 's/^\([A-Z2-7]\{56\}\)$/\1/p' SUBMISSION.md)
           web=$(sed -n 's/.*value="\([A-Z2-7]\{56\}\)".*/\1/p' web/index.html)
-          pinned=CDF3HEEE3MDBEZON3QOJRTYD6BXUKZZPG4DWZDSII5W6NHLIR57P3LVW
+          pinned=CC2YWMCEKNAMBJUI2PJ5KAKKBSO5I62PM6NSXBJZEIMPTVYNX652DS2R
           echo "README:        $readme"
           echo "SUBMISSION.md: $submission"
           echo "web prefill:   $web"

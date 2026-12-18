@@ -84,7 +84,7 @@ and the web page server, and bash for the shell demo. Dependency versions are lo
 cargo test --locked
 ```
 
-Forty-two tests cover the happy path, the silent-payer claim at the exact
+Forty-four tests cover the happy path, the silent-payer claim at the exact
 second the window ends, disputes, a dispute arriving after the
 review window has closed, submitting before the job is funded, a
 bad milestone index and a split above 10,000 basis points,
@@ -94,7 +94,10 @@ split rounding (dust goes to the payer, the two payouts always add
 up to the milestone, and both split extremes settle), reclaiming
 unsubmitted milestones while submitted ones survive, out-of-order
 submissions, double funding, double release, constructor validation
-including degenerate and zero addresses in every position, the payer signature, and a token
+including degenerate and zero addresses in every position, a
+freelancer that is another asset's StellarAsset contract and can
+never sign, sweep recipients of that same kind, the payer
+signature, and a token
 that does not exist, submission and funding at or after the
 deadline, a zero proof hash, a disputed split on a near-maximum
 amount, the same proof hash being rejected for a second milestone,
@@ -311,16 +314,16 @@ truncating the answer.
 
 A run from 18 December 2026, if you would rather inspect than deploy:
 
-- Contract: `CDF3HEEE3MDBEZON3QOJRTYD6BXUKZZPG4DWZDSII5W6NHLIR57P3LVW`
-- Deploy: `e415eecda66bddaf8860e36ff013d64e0bcd361dafe9c600b083cd5858e540ec`
-- Fund: `225550ce9dbd33ee425ca022ea53849fb0a7907fba1c20726b56080675069725`
-- Submit milestone 1: `1ef14f791c5124d9cf74773c8fbb86378c70da597026e75c8a73f07422fc30a8`
-- Approve milestone 1: `88e51edcf9307116c2f62559e64c6b382a8a3ece8eeda160f384b63486deecb0`
-- Submit milestone 2: `c8e0fed3c6b8e04dd50f3509abfdd5011b276a1a976b4cb11547918a6974be71`
-- Dispute milestone 2: `25b0bfb9ac57dd91ce9ac5350753be1036f77fae1dadd9c4ef766849f623b05d`
-- Resolve 60/40: `a80bac15cbb43a7b2d26bd5b129a95e3a0762cb206d11cd64be73286fad13185`
+- Contract: `CC2YWMCEKNAMBJUI2PJ5KAKKBSO5I62PM6NSXBJZEIMPTVYNX652DS2R`
+- Deploy: `474ae64631d699be44b322fbc1fb7e8d911bc93fbe394c0a04a7e6adcb7cb238`
+- Fund: `3b0fdf336beadd8daed94aba0cd71c7fa01cbb7513038816b6b7d62756bc61f9`
+- Submit milestone 1: `ca5abc9ff5183dcb485da7ea54d452fc6e723afc5ce0ce319da4fe6a428ad2b6`
+- Approve milestone 1: `eb72c176fbeefbb861223205b8a9ed5aa354610238ba9cb47ea9d0df10a4a62b`
+- Submit milestone 2: `a64ae3790833561892d8b3fdc5766bc67c467cfa9bbc248343cd967a058bbbcf`
+- Dispute milestone 2: `cd2b4a9f321606ac383cd045fcbdf92e95ecc99b3b1a083840c0c937d49817a6`
+- Resolve 60/40: `2bbf6a9a39150030941d029cf92a287a4fe4f4d28bea6fecbfb0478245d7923e`
 
-Contract wasm hash: `b86e7db87c1d25397995b19acea188619bda682298bd14320906f83d38c0aabf`. The web page refuses to
+Contract wasm hash: `e5bf34861588e4b07af095490314549b49956f930a847aa00554adb13e36504f`. The web page refuses to
 render a job whose contract code does not match this hash.
 
 Milestone 1 ended Released, milestone 2 ended Resolved, and the
@@ -335,7 +338,13 @@ in the page, so a mainnet contract id will not be found there.
 Paste a testnet contract id
 and it checks the contract code against the published wasm hash,
 reads the job and the token balance from testnet Soroban RPC, and renders
-the milestone states and full proof hashes. The bundled file is
+the milestone states and full proof hashes. That match, the job, and
+the balance are the RPC's reports, not independently verified by the
+page: a lying RPC could fabricate all three consistently, so check
+the contract id and token id against what was agreed. Amounts render
+in the token's base units exactly as stored, with no symbol or
+decimal count guessed, so the demo job's 10 XLM shows as 100,000,000
+base units. The bundled file is
 `dist/stellar-sdk.min.js` from `@stellar/stellar-sdk` 17.5.0, the
 version locked in `package-lock.json`, copied byte for byte. Its
 SHA-256 is
@@ -350,6 +359,11 @@ meta content security policy cannot set it. No build step:
 ```bash
 python3 -m http.server --bind 127.0.0.1 --directory web 8000
 ```
+
+Run that from the repository root, then open
+http://127.0.0.1:8000 in a browser. Opening `web/index.html` as a
+file does not work: the page loads its script as a module, which
+browsers refuse over `file://`.
 
 ## Contract interface
 
@@ -391,8 +405,11 @@ python3 -m http.server --bind 127.0.0.1 --directory web 8000
   underpaying the freelancer, or paying out of an escrow that
   no longer holds the milestone. A
   token that lies about its own balances is outside that
-  protection. A classic asset still needs the freelancer to
-  hold a trustline before payouts can land, and
+  protection. A classic asset still needs each side to hold a
+  trustline before money can land with them: the freelancer for
+  payouts, and the payer for refunds and dispute shares, so a
+  payer who closes their trustline after funding blocks those
+  paths until it is re-added. And
   an issuer with clawback or freeze powers keeps those powers over
   escrowed funds, so check who issues the token. The freelancer
   checks the token address and the funded flag before starting.
@@ -410,7 +427,15 @@ python3 -m http.server --bind 127.0.0.1 --directory web 8000
   and thirty days, deadline at most five years out, funding only
   until the agreed fund-by time. The freelancer does not sign the
   terms at creation; submitting the first proof is their consent,
-  after checking the token address and the funded flag. Reading a
+  after checking the token address and the funded flag. Both sides
+  also check the freelancer address itself before funding: the
+  constructor refuses a StellarAsset contract there, but an account
+  nobody holds the key to, or a contract with no way to authorize,
+  can only be caught by checking. Job terms, amounts, parties, and
+  proof hashes are public to anyone holding the contract id. There
+  is no wallet interface yet: the browser page only reads jobs, and
+  the lifecycle runs through the demo scripts or direct contract
+  calls. Reading a
   job needs a Stellar RPC endpoint, and old events eventually age
   out of RPC retention, so reconstructing the history of an old
   job needs the ledger transactions and archive data, not the
@@ -433,8 +458,11 @@ python3 -m http.server --bind 127.0.0.1 --directory web 8000
 - One contract per job. Deployment is cheap on Stellar, and it keeps
   every job's money and history isolated from every other job.
 - The shell demo's final checks trust the single hardcoded RPC it
-  talks to; unlike the JavaScript demo, it does not cross-check
-  them against Horizon.
+  talks to and the Stellar CLI's own handling of the authorization
+  entries it signs; unlike the JavaScript demo, it does not derive
+  the contract id locally, check auth entry root invocations
+  itself, or cross-check the outcome against Horizon. The
+  JavaScript demo is the one that verifies those.
 - The shell demo refuses relative or empty `PATH` entries,
   `BASH_ENV`, and functions imported through the environment,
   and prints every program it resolved and the Stellar CLI

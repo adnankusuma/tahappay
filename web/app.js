@@ -14,6 +14,7 @@
   const input = document.getElementById("contract-id");
   const button = document.getElementById("lookup-button");
   const result = document.getElementById("result");
+  const PREFILLED_ID = input.value.trim().toUpperCase();
   const RPC_URL = "https://soroban-testnet.stellar.org";
 
   // Every export this page uses has to be there, not just rpc. A
@@ -157,7 +158,7 @@
   // The wasm hash of the TahapPay contract this page knows how to
   // read, as published in the README. A look-alike contract that
   // returns a perfect job shape but runs different code is refused.
-  const EXPECTED_WASM_HASH = "b86e7db87c1d25397995b19acea188619bda682298bd14320906f83d38c0aabf";
+  const EXPECTED_WASM_HASH = "e5bf34861588e4b07af095490314549b49956f930a847aa00554adb13e36504f";
   // A well-known unfunded account works as the simulation source; the
   // call is read-only and never submitted.
   const SIM_SOURCE = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
@@ -169,14 +170,9 @@
   // value is rendered. Anything off is an error, not a job.
   const ADDRESS_RE = /^[GC][A-Z2-7]{55}$/;
   const CONTRACT_RE = /^C[A-Z2-7]{55}$/;
-  // The all-zero account and contract addresses. The payer signed
-  // the job terms at deployment and the token had to be a deployed
-  // contract, so neither can be the zero address in a real job.
-  // The freelancer signs nothing at deployment, so a zero
-  // freelancer is only refused once a milestone shows work was
-  // delivered or settled, which the zero address cannot have
-  // signed for; that check sits after the milestone loop below,
-  // where the states are known.
+  // The all-zero account and contract addresses. The constructor
+  // refuses them in every position, payer, freelancer, and token,
+  // so none of them can appear in a real job.
   const ZERO_ACCOUNT = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
   const ZERO_CONTRACT = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
   // Milestone amounts are i128 values on chain, so nothing a real
@@ -217,7 +213,10 @@
     if (!ADDRESS_RE.test(String(job.freelancer))) return null;
     if (String(job.payer) === String(job.freelancer)) return null;
     if (String(job.payer) === ZERO_ACCOUNT || String(job.payer) === ZERO_CONTRACT) return null;
-    if (String(job.token) === ZERO_CONTRACT) return null;
+    if (String(job.freelancer) === ZERO_ACCOUNT ||
+        String(job.freelancer) === ZERO_CONTRACT) return null;
+    if (String(job.token) === ZERO_ACCOUNT ||
+        String(job.token) === ZERO_CONTRACT) return null;
     if (!CONTRACT_RE.test(String(job.token))) return null;
     if (!StrKey.isValidEd25519PublicKey(String(job.payer)) &&
         !StrKey.isValidContract(String(job.payer))) return null;
@@ -314,18 +313,6 @@
     }
     if (total > I128_MAX) return null;
     if (asAmount(job.total) !== total) return null;
-    // A zero freelancer beside milestones that are all still
-    // pending, or all refunded, is a job nobody has delivered
-    // on yet and renders as it stands. The moment any milestone
-    // sits outside those two states, somebody submitted,
-    // disputed, or settled work, and the zero address cannot
-    // have signed for any of it, so the job is refused.
-    if ((String(job.freelancer) === ZERO_ACCOUNT ||
-         String(job.freelancer) === ZERO_CONTRACT) &&
-        milestones.some((m) =>
-          m.state !== "Pending" && m.state !== "Refunded")) {
-      return null;
-    }
     return {
       payer: String(job.payer),
       freelancer: String(job.freelancer),
@@ -366,14 +353,21 @@
     return node;
   }
 
-  function submittedCell(m, reviewWindow) {
+  function submittedCell(m, reviewWindow, now, byReaderClock) {
     if (m.submittedAt <= 0) return el("td", "\u2014");
     const cell = el("td", new Date(m.submittedAt * 1000).toLocaleString());
     if (m.state === "Submitted") {
+      const ends = m.submittedAt + reviewWindow;
       cell.append(
         document.createElement("br"),
         "review window ends " +
-          new Date((m.submittedAt + reviewWindow) * 1000).toLocaleString(),
+          new Date(ends * 1000).toLocaleString() +
+          (now >= ends
+            ? "; the window has ended" +
+              (byReaderClock ? " by your clock" : "") +
+              ", so the freelancer can claim now and a dispute " +
+              "is too late"
+            : ""),
       );
     }
     return cell;
@@ -385,6 +379,10 @@
       throw refused("Refused: that contract did not return a valid TahapPay job.");
     }
     result.replaceChildren();
+    const byReaderClock = ledgerTime === null || ledgerTime === undefined;
+    const now = byReaderClock ? Math.floor(Date.now() / 1000) : ledgerTime;
+    const deadlinePassed = now >= job.deadline;
+    const pendingLeft = job.milestones.some((m) => m.state === "Pending");
     const summary = document.createElement("p");
     summary.append(
       "Contract ", el("span", contractId, "mono"),
@@ -409,7 +407,21 @@
         " (" + job.reviewWindow + " seconds)" +
         " \u00b7 fund by " + new Date(job.fundBy * 1000).toLocaleString() +
         " \u00b7 deadline " + new Date(job.deadline * 1000).toLocaleString() +
-        " (your local time)", 
+        " (your local time)" +
+        (deadlinePassed
+          ? ". The deadline has passed" +
+            (byReaderClock ? " by your clock" : "") +
+            (job.funded && pendingLeft
+              ? ": milestones never submitted can be reclaimed by " +
+                "the payer, and no new delivery can be submitted, " +
+                "so do not start work on a pending milestone"
+              : ": no new delivery can be submitted")
+          : "") +
+        (byReaderClock
+          ? ""
+          : ". Ledger close time " +
+            new Date(ledgerTime * 1000).toLocaleString() +
+            " (your local time)"),
       document.createElement("br"),
       "The RPC reports contract code matching the published TahapPay wasm hash" +
         (ledger ? " at ledger " + ledger : "") + ". " +
@@ -442,7 +454,7 @@
         el("td", units(m.amount)),
         el("td", m.state, "state " + m.state.toLowerCase()),
         el("td", m.proof, "mono"),
-        submittedCell(m, job.reviewWindow),
+        submittedCell(m, job.reviewWindow, now, byReaderClock),
       );
       body.append(row);
     });
@@ -611,7 +623,16 @@
         new TextDecoder("utf-8", { fatal: true }).decode(body),
       )?._embedded?.records?.[0];
       if (!record || typeof record !== "object") return null;
-      return { sequence: record.sequence, ledgerTime: ledgerCloseTime(record) };
+      // The sequence is only trusted when the record itself
+      // passed the header checks inside ledgerCloseTime. A
+      // record judged unusable there must not still block the
+      // lookup through its sequence; the caller falls back to
+      // the labelled reader-clock checks instead.
+      const ledgerTime = ledgerCloseTime(record);
+      return {
+        sequence: ledgerTime === null ? null : record.sequence,
+        ledgerTime,
+      };
     } catch {
       return null;
     } finally {
@@ -637,9 +658,9 @@
   // page address leaves focus where the reader put it.
   async function lookup(userInitiated = false) {
     const seq = ++lookupSeq;
-    const contractId = input.value.trim();
+    const contractId = input.value.trim().toUpperCase();
     if (!/^C[A-Z2-7]{55}$/.test(contractId)) {
-      showError("That does not look like a contract id. It should start with C and be 56 characters.");
+      showError("That does not look like a contract id. It should start with C, use uppercase letters and digits 2 to 7, and be 56 characters.");
       if (userInitiated) input.focus();
       return;
     }
@@ -647,6 +668,24 @@
       showError("That contract id fails its checksum. Check for a typo.");
       if (userInitiated) input.focus();
       return;
+    }
+    // The address bar and the footer follow the job actually
+    // being read, so a copied link opens the same job and the
+    // footer never calls a hand-typed id the recorded demo job.
+    input.value = contractId;
+    try {
+      const url = new URL(location.href);
+      url.searchParams.set("contract", contractId);
+      history.replaceState(null, "", url);
+    } catch {
+      // A page opened in a context that refuses history writes
+      // still reads the job; only the shareable link is lost.
+    }
+    const footerNote = document.getElementById("footer-note");
+    if (footerNote && contractId !== PREFILLED_ID) {
+      footerNote.textContent =
+        "The contract id above replaced the recorded demo job " +
+        "that is normally prefilled.";
     }
     button.disabled = true;
     input.disabled = true;
@@ -742,7 +781,12 @@
         );
       }
       if (rpc.Api.isSimulationError(sim)) {
-        throw new Error(sim.error);
+        // Marked as a simulation answer, so error text the RPC
+        // chose cannot be mistaken for the size-cap message in
+        // the catch block below.
+        const err = new Error(sim.error);
+        err.fromSimulation = true;
+        throw err;
       }
       // The ledger close time the time verdicts rest on. It has
       // to come from about the same ledger as the job read, under
@@ -912,7 +956,8 @@
       // plain words instead, the same way the JavaScript demo
       // reports it.
       showError(err.userMessage ??
-        (String(err?.message ?? err ?? "").includes("maxContentLength")
+        (!err.fromSimulation &&
+          String(err?.message ?? err ?? "").includes("maxContentLength")
           ? "The RPC answer was larger than the 1000000 byte limit " +
             "this page will read, so the lookup stopped. Try again."
           : "Could not read that job. The connection or the RPC service " +
@@ -942,7 +987,7 @@
 
   button.addEventListener("click", () => lookup(true));
   input.addEventListener("keydown", (event) => {
-    if (event.key === "Enter") lookup(true);
+    if (event.key === "Enter" && !event.isComposing) lookup(true);
   });
 
   // The page is ready: stop the boot timer that would otherwise

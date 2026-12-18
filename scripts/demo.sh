@@ -260,10 +260,9 @@ def kept(data):
             or 0x180B <= ord(c) <= 0x180F
             or 0x200B <= ord(c) <= 0x200F
             or 0x2028 <= ord(c) <= 0x202E
-            or 0x2060 <= ord(c) <= 0x2064
-            or 0x2066 <= ord(c) <= 0x206F
+            or 0x2060 <= ord(c) <= 0x206F
             or 0xFE00 <= ord(c) <= 0xFE0F
-            or 0xFFF9 <= ord(c) <= 0xFFFB
+            or 0xFFF0 <= ord(c) <= 0xFFFB
             or 0xE0000 <= ord(c) <= 0xE007F
             or 0xE0100 <= ord(c) <= 0xE01EF
             or 0x13430 <= ord(c) <= 0x1343F
@@ -479,7 +478,7 @@ FREELANCER_IDENTITY="freelancer"
 # match it exactly before anything is deployed, so this script can
 # never put different code on testnet than the page and the README
 # describe.
-EXPECTED_WASM_HASH="b86e7db87c1d25397995b19acea188619bda682298bd14320906f83d38c0aabf"
+EXPECTED_WASM_HASH="e5bf34861588e4b07af095490314549b49956f930a847aa00554adb13e36504f"
 
 sha256() {
   if [ "$SHA256_MODE" = sum ]; then
@@ -751,6 +750,31 @@ if [ "$BUILT_HASH" != "$EXPECTED_WASM_HASH" ]; then
   exit 1
 fi
 echo "Wasm hash matches the published pin."
+# The hash was read from the build output path, which may have
+# existed with loose permissions from before this script set its
+# umask. Deploying from that same path would let another local
+# account swap the file between the hash check and the CLI
+# reading it. The verified bytes are copied into the private
+# config directory, hashed again there, and deployed from the
+# copy in a fresh owner-only temporary directory, so what
+# uploads is what was checked.
+if ! WASM_DIR=$("$MKTEMP_BIN" -d) || [ -z "$WASM_DIR" ]; then
+  echo "could not create a temporary directory for the wasm copy; refusing" >&2
+  exit 1
+fi
+"$PYTHON3_BIN" -I -c '
+import os, sys
+src, dst = sys.argv[1], sys.argv[2]
+data = open(src, "rb").read()
+fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+with os.fdopen(fd, "wb") as f:
+    f.write(data)
+' "$WASM" "$WASM_DIR/tahappay.wasm"
+if [ "$(sha256 "$WASM_DIR/tahappay.wasm")" != "$EXPECTED_WASM_HASH" ]; then
+  echo "copied wasm hash does not match the published $EXPECTED_WASM_HASH; refusing to deploy" >&2
+  exit 1
+fi
+WASM="$WASM_DIR/tahappay.wasm"
 
 # Two milestones: 3 XLM and 7 XLM, in stroops. Review window one hour,
 # deadline one day from now.

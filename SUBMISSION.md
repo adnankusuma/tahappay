@@ -54,7 +54,7 @@ while the debit stays exact.
 ## It runs
 
 Testnet contract:
-CDF3HEEE3MDBEZON3QOJRTYD6BXUKZZPG4DWZDSII5W6NHLIR57P3LVW
+CC2YWMCEKNAMBJUI2PJ5KAKKBSO5I62PM6NSXBJZEIMPTVYNX652DS2R
 
 That job funded 10 XLM across two milestones. The first was submitted
 and approved. The second was submitted, disputed, and settled 60/40
@@ -67,14 +67,20 @@ To run it yourself, first check the prerequisites in the README
 testnet accounts, so there are no accounts or keys to set up first.
 There is also a static page in web/ that reads TahapPay jobs after
 checking the contract code against the published
-wasm hash. That page is testnet only: its testnet Soroban RPC
-endpoint and network passphrase are fixed in the page, so a
-mainnet contract id will not be found there.
+wasm hash. That match, the job, and the token balance are the RPC's
+reports, not independently verified by the page, and amounts render
+in the token's base units with no symbol or decimals guessed, so
+the demo job's 10 XLM shows as 100,000,000 base units. Serve it from
+the repository root with python3 -m http.server --bind 127.0.0.1
+--directory web 8000 and open http://127.0.0.1:8000; opening the
+file directly does not work. That page is testnet only: its testnet
+Soroban RPC endpoint and network passphrase are fixed in the page,
+so a mainnet contract id will not be found there.
 Repository: https://github.com/adnankusuma/tahappay
 
 ## Testing
 
-Forty-two contract tests, all passing. They cover the happy path, the
+Forty-four contract tests, all passing. They cover the happy path, the
 silent-payer claim at the exact second the window ends, a dispute
 freezing both sides out, a dispute arriving after the review
 window has closed, submitting before the job is funded, a bad
@@ -86,7 +92,9 @@ extremes, a disputed split on a near-maximum amount, reclaiming
 unsubmitted milestones, submitted work surviving the deadline,
 out-of-order submissions, double funding, double release,
 constructor validation including degenerate and zero addresses in
-every position, the payer
+every position, a freelancer that is another asset's StellarAsset
+contract and can never sign, sweep recipients of that same kind,
+the payer
 signature and a token that does not exist, submission and funding
 at or after the deadline, a zero
 proof hash, the same proof being rejected for a second milestone,
@@ -111,7 +119,10 @@ calls failing without the right signature.
 
 ## What is not done
 
-It is testnet only and unaudited. A disputed milestone needs both
+It is testnet only and unaudited. There is no wallet interface yet:
+the browser page only reads jobs, and the lifecycle runs through the
+demo scripts or direct contract calls. Job terms and amounts are
+public to anyone holding the contract id. A disputed milestone needs both
 sides to agree on a split; there is no arbitrator yet, because picking
 who gets to arbitrate is its own problem and I would rather ship the
 honest version than a fake one. The proof hash shows a file existed at

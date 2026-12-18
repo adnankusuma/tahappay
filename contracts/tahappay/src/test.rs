@@ -257,7 +257,13 @@ fn constructor_rejects_nonsense() {
     env.ledger().with_mut(|ledger| ledger.timestamp = 1_000_000);
     let payer = Address::generate(&env);
     let freelancer = Address::generate(&env);
-    let token = Address::generate(&env);
+    // A real token, so each case below fails for its stated reason
+    // and not at the token executable check, which would mask a
+    // deleted amount, window, or deadline rejection.
+    let token_admin = Address::generate(&env);
+    let token = env
+        .register_stellar_asset_contract_v2(token_admin)
+        .address();
 
     // Same person on both sides.
     let result = catch_unwind(AssertUnwindSafe(|| env.register(
@@ -324,9 +330,9 @@ fn constructor_rejects_nonsense() {
     let result = catch_unwind(AssertUnwindSafe(|| env.register(
         TahapPay,
         (
-            payer,
-            freelancer,
-            token,
+            payer.clone(),
+            freelancer.clone(),
+            token.clone(),
             Vec::from_array(&env, [100]),
             3600u64,
             1_000_000_000_000u64,
@@ -334,6 +340,53 @@ fn constructor_rejects_nonsense() {
         ),
     )));
     assert!(result.is_err());
+
+    // Empty milestone list, a negative amount, and eleven
+    // milestones, one past the cap.
+    for amounts in [
+        Vec::new(&env),
+        Vec::from_array(&env, [-100i128]),
+        Vec::from_array(&env, [1i128; 11]),
+    ] {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            env.register(
+                TahapPay,
+                (
+                    payer.clone(),
+                    freelancer.clone(),
+                    token.clone(),
+                    amounts,
+                    3600u64,
+                    2_000_000u64,
+                    2_000_000u64,
+                ),
+            )
+        }));
+        assert!(result.is_err());
+    }
+
+    // Review window above the thirty-day ceiling, and a fund-by
+    // time after the deadline it must sit inside.
+    for (window, deadline, fund_by) in [
+        (30 * 24 * 3600 + 1, 2_000_000u64, 2_000_000u64),
+        (3600u64, 2_000_000u64, 2_000_001u64),
+    ] {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            env.register(
+                TahapPay,
+                (
+                    payer.clone(),
+                    freelancer.clone(),
+                    token.clone(),
+                    Vec::from_array(&env, [100i128]),
+                    window,
+                    deadline,
+                    fund_by,
+                ),
+            )
+        }));
+        assert!(result.is_err());
+    }
 }
 
 #[test]
@@ -1378,6 +1431,84 @@ fn sweeps_reject_zero_recipient_and_zero_token() {
         token::Client::new(&setup.env, &other).balance(&setup.contract),
         77
     );
+    assert_eq!(client.sweep_excess(&setup.payer.clone(), &100), 100);
+    assert_eq!(
+        client.sweep_token(&other.clone(), &setup.freelancer.clone(), &77, &77),
+        77
+    );
+    assert_eq!(balance(&setup, &setup.contract), 500);
+}
+
+#[test]
+fn constructor_rejects_freelancer_that_can_never_sign() {
+    extern crate std;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    // A StellarAsset contract can never authorize a job call, so
+    // naming one as freelancer would fund a job nobody can
+    // submit, claim, resolve, or cancel. Mocked auths would hide
+    // that in the happy tests, so the rejection has to happen at
+    // creation, beside the zero-address rejection.
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().with_mut(|ledger| ledger.timestamp = 1_000_000);
+    let payer = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = env
+        .register_stellar_asset_contract_v2(token_admin)
+        .address();
+    let other_admin = Address::generate(&env);
+    let asset = env
+        .register_stellar_asset_contract_v2(other_admin)
+        .address();
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        env.register(
+            TahapPay,
+            (
+                payer,
+                asset,
+                token,
+                Vec::from_array(&env, [100i128]),
+                3600u64,
+                2_000_000u64,
+                2_000_000u64,
+            ),
+        )
+    }));
+    assert!(result.is_err());
+}
+
+#[test]
+fn sweeps_reject_recipient_that_can_never_move_tokens() {
+    // A third asset's StellarAsset contract only ever moves its
+    // own asset, so sweeping job-token excess or a stray token to
+    // it would turn the rescue into a permanent lock. Both sweeps
+    // refuse it, and the real sweeps still work afterwards.
+    let setup = setup(&[500], 3600, 86_400);
+    let client = client(&setup);
+    client.fund();
+    let mint = token::StellarAssetClient::new(&setup.env, &setup.token);
+    mint.mint(&setup.contract, &100);
+    let other_admin = Address::generate(&setup.env);
+    let other = setup
+        .env
+        .register_stellar_asset_contract_v2(other_admin)
+        .address();
+    token::StellarAssetClient::new(&setup.env, &other).mint(&setup.contract, &77);
+    let third_admin = Address::generate(&setup.env);
+    let third = setup
+        .env
+        .register_stellar_asset_contract_v2(third_admin)
+        .address();
+
+    assert_eq!(
+        client.try_sweep_excess(&third.clone(), &100),
+        Err(Ok(Error::DegenerateAddress))
+    );
+    assert_eq!(
+        client.try_sweep_token(&other.clone(), &third.clone(), &77, &77),
+        Err(Ok(Error::DegenerateAddress))
+    );
+    assert_eq!(balance(&setup, &setup.contract), 600);
     assert_eq!(client.sweep_excess(&setup.payer.clone(), &100), 100);
     assert_eq!(
         client.sweep_token(&other.clone(), &setup.freelancer.clone(), &77, &77),
