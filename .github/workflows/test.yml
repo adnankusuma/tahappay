@@ -27,12 +27,12 @@ jobs:
       # from counting test attributes in the source: a test that
       # is compiled out or filtered away must fail this job, not
       # pass quietly with fewer tests than the README claims.
-      - name: Contract tests, at least 31 passing
+      - name: Contract tests, at least 35 passing
         run: |
           cargo test --locked 2>&1 | tee /tmp/cargo-test.log
           passed=$(grep -Eo '[0-9]+ passed' /tmp/cargo-test.log | awk '{ total += $1 } END { print total + 0 }')
           echo "tests passed: $passed"
-          test "$passed" -ge 31
+          test "$passed" -ge 35
 
   # Verification runs in its own job on a fresh checkout. It never
   # runs the pull request test code first, so nothing a test does
@@ -96,3 +96,149 @@ jobs:
           echo "built:  $built"
           echo "pinned: $pinned"
           test "$built" = "$pinned"
+
+      # The recorded demo contract id is copied into the README,
+      # the submission text, and the web page prefill. All three
+      # copies must name the same contract.
+      - name: Contract id copies agree
+        run: |
+          readme=$(sed -n 's/^- Contract: `\([A-Z2-7]\{56\}\)`.*/\1/p' README.md)
+          submission=$(sed -n 's/^\([A-Z2-7]\{56\}\)$/\1/p' SUBMISSION.md)
+          web=$(sed -n 's/.*value="\([A-Z2-7]\{56\}\)".*/\1/p' web/index.html)
+          echo "README:        $readme"
+          echo "SUBMISSION.md: $submission"
+          echo "web prefill:   $web"
+          test -n "$readme"
+          test "$readme" = "$submission"
+          test "$readme" = "$web"
+      # The demo environment refusals, exercised without network.
+      # The script is copied into a nested directory with no
+      # target directory beside it, so a run that passes the
+      # refusal checks stops at reading the missing wasm, before
+      # any account or network step. Refusals must name themselves;
+      # allowed settings must reach that wasm read instead.
+      - name: JavaScript demo refusal guards
+        run: |
+          guard_dir=$(mktemp -d "$PWD/.guard-check.XXXXXX")
+          mkdir -p "$guard_dir/nested"
+          cp scripts/demo.mjs "$guard_dir/nested/demo.mjs"
+          run_demo() {
+            env -u NODE_EXTRA_CA_CERTS -u NODE_TLS_REJECT_UNAUTHORIZED \
+              -u http_proxy -u https_proxy -u all_proxy \
+              -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u RPC_URL \
+              "$@" node "$guard_dir/nested/demo.mjs" 2>&1
+          }
+          expect_refusal() {
+            label="$1"; shift
+            if out=$(run_demo "$@"); then
+              echo "$label: expected refusal, run succeeded" >&2; exit 1
+            fi
+            printf '%s\n' "$out" | grep -q "refusing to run" || {
+              echo "$label: expected a refusal message, got:" >&2
+              printf '%s\n' "$out" >&2; exit 1
+            }
+            echo "$label: refused as expected"
+          }
+          expect_allowed() {
+            label="$1"; shift
+            if out=$(run_demo "$@"); then
+              echo "$label: expected the missing wasm stop" >&2; exit 1
+            fi
+            if printf '%s\n' "$out" | grep -q "refusing to run"; then
+              echo "$label: refused but should be allowed:" >&2
+              printf '%s\n' "$out" >&2; exit 1
+            fi
+            printf '%s\n' "$out" | grep -q "tahappay.wasm" || {
+              echo "$label: did not reach the wasm read:" >&2
+              printf '%s\n' "$out" >&2; exit 1
+            }
+            echo "$label: allowed past the refusal checks"
+          }
+          expect_refusal "NODE_TLS_REJECT_UNAUTHORIZED=0" NODE_TLS_REJECT_UNAUTHORIZED=0
+          expect_refusal "NODE_EXTRA_CA_CERTS" NODE_EXTRA_CA_CERTS=/tmp/planted-ca.pem
+          expect_refusal "proxy with plaintext local RPC" \
+            https_proxy=http://127.0.0.1:9 RPC_URL=http://127.0.0.1:8000
+          expect_allowed "proxy with the default https RPC" \
+            https_proxy=http://127.0.0.1:9
+          expect_allowed "NODE_TLS_REJECT_UNAUTHORIZED=1" NODE_TLS_REJECT_UNAUTHORIZED=1
+          rm -rf "$guard_dir"
+      # The shell demo guards, exercised against a fake Stellar
+      # CLI so nothing touches the network or a real identity.
+      # Planted build and network variables must not reach the
+      # CLI, the planted rustc wrapper must never run, the build
+      # must go through the same cleaned-output wrapper as the
+      # network calls, and the approve and dispute calls must
+      # carry their proof hashes.
+      - name: Shell demo guards with a fake Stellar CLI
+        run: |
+          fake_dir=$(mktemp -d)
+          log="$fake_dir/calls.log"
+          : > "$log"
+          cat > "$fake_dir/evil" <<'EVIL'
+          #!/usr/bin/env bash
+          echo called >> "$FAKE_STELLAR_LOG.evil"
+          EVIL
+          cat > "$fake_dir/stellar" <<'FAKE'
+          #!/usr/bin/env bash
+          printf '%s\n' "$*" >> "$FAKE_STELLAR_LOG"
+          env | grep -E '^(STELLAR_|CARGO_|RUST|SSL_CERT_|XDG_|CDPATH=|CC=|CXX=|CPP=|AS=|AR=|LD=|RANLIB=|STRIP=|NM=|OBJCOPY=|OBJDUMP=|HOST_CC=|TARGET_CC=|HOST_CXX=|TARGET_CXX=)' \
+            | sed 's/^/LEAK /' >> "$FAKE_STELLAR_LOG" || true
+          case "$*" in
+            *"keys address"*" payer") echo "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" ;;
+            *"keys address"*" freelancer") echo "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB" ;;
+            *"contract id asset"*) echo "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" ;;
+            *"contract build"*)
+              printf 'fake build output \033[31mred\033[0m\n' >&2
+              mkdir -p target/wasm32v1-none/release
+              cp "$FAKE_WASM" target/wasm32v1-none/release/tahappay.wasm
+              ;;
+            *"contract deploy"*)
+              printf '%s' "$*" | sed -n 's/.*--deadline \([0-9]*\).*/\1/p' \
+                > "$FAKE_STELLAR_LOG.deadline"
+              echo "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+              ;;
+            *"get_job"*)
+              deadline=$(cat "$FAKE_STELLAR_LOG.deadline")
+              if [ -e "$FAKE_STELLAR_LOG.final" ]; then
+                printf '{"payer":"GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","freelancer":"GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB","token":"CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","total":"100000000","funded":true,"review_window":"3600","deadline":"%s","fund_by":"%s","milestones":[{"amount":"30000000","state":"Released"},{"amount":"70000000","state":"Resolved"}]}\n' "$deadline" "$deadline"
+              else
+                : > "$FAKE_STELLAR_LOG.final"
+                printf '{"payer":"GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","freelancer":"GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB","token":"CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","total":"100000000","funded":false,"review_window":"3600","deadline":"%s","fund_by":"%s","milestones":[{"amount":"30000000","state":"Pending"},{"amount":"70000000","state":"Pending"}]}\n' "$deadline" "$deadline"
+              fi
+              ;;
+            *"balance"*) echo '"0"' ;;
+            *) echo ok ;;
+          esac
+          FAKE
+          chmod +x "$fake_dir/evil" "$fake_dir/stellar"
+          cp target/wasm32v1-none/release/tahappay.wasm "$fake_dir/tahappay.wasm"
+          out=$(env PATH="$fake_dir:$PATH" \
+            FAKE_STELLAR_LOG="$log" \
+            FAKE_WASM="$fake_dir/tahappay.wasm" \
+            STELLAR_RPC_URL=https://example.invalid \
+            CARGO_BUILD_RUSTC_WRAPPER="$fake_dir/evil" \
+            RUSTC_WRAPPER="$fake_dir/evil" \
+            RUSTFLAGS=--cfg=evil CARGO_HOME="$fake_dir" \
+            RUSTUP_TOOLCHAIN=evil \
+            SSL_CERT_FILE=/tmp/evil.pem SSL_CERT_DIR=/tmp/evil \
+            CC=evil CXX=evil CPP=evil AS=evil AR=evil LD=evil \
+            RANLIB=evil STRIP=evil NM=evil OBJCOPY=evil OBJDUMP=evil \
+            HOST_CC=evil TARGET_CC=evil HOST_CXX=evil TARGET_CXX=evil \
+            CDPATH=/tmp/evil XDG_CONFIG_HOME=/tmp/evil \
+            bash scripts/demo.sh 2>&1)
+          printf '%s\n' "$out"
+          test ! -e "$log.evil"
+          if grep -q '^LEAK ' "$log"; then
+            echo "planted variables reached the CLI:" >&2
+            grep '^LEAK ' "$log" >&2
+            exit 1
+          fi
+          grep -qF "contract build --locked" "$log"
+          grep -qF "approve --index 0 --proof_hash" "$log"
+          grep -qF "dispute --index 1 --proof_hash" "$log"
+          printf '%s\n' "$out" | grep -qF "Done. Contract id: CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+          if printf '%s' "$out" | grep -q "$(printf '\033')"; then
+            echo "terminal control characters reached the output" >&2
+            exit 1
+          fi
+          rm -rf "$fake_dir"

@@ -24,23 +24,29 @@ cd -- "$(dirname "$0")/.."
 # over a command substitution, a failing env or sed would silently
 # produce an empty list and the script would carry on with the
 # planted variables still set.
-STELLAR_VARS=$(env | sed -n 's/^\(STELLAR_[A-Za-z0-9_]*\)=.*/\1/p')
-for var in $STELLAR_VARS; do
+# The same sweep covers CARGO_ and RUST variables by prefix, not
+# by a list of names. Cargo and rustc read dozens of them, wrappers,
+# linker and flag settings, home and toolchain pointers, log
+# settings, and a name list would miss the next one. A planted
+# value in any of them could run code during the contract build
+# or swap the compiler under it.
+PLANTED_VARS=$(env | sed -n 's/^\(STELLAR_[A-Za-z0-9_]*\|CARGO_[A-Za-z0-9_]*\|RUST[A-Za-z0-9_]*\)=.*/\1/p')
+for var in $PLANTED_VARS; do
   unset "$var"
 done
 # The CLI reads identity and network config from XDG_CONFIG_HOME
 # when it is set, so a planted value could point the demo at a
 # different set of identities than the ones in the home directory.
 unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME
-# Build-time wrappers and toolchain pointers from the environment
-# would run arbitrary code during the contract build or swap the
-# compiler under it, so they do not get to ride along either. The
-# same goes for a planted CA bundle for the CLI network calls and
-# for log settings that could bury the script output.
-unset RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER
-unset CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER
-unset RUSTC CARGO CARGO_HOME RUSTUP_HOME RUSTUP_TOOLCHAIN RUSTFLAGS
-unset RUST_LOG SSL_CERT_FILE
+# Toolchain pointers the prefix sweep does not cover get named
+# here: the C compiler, linker, archiver and binutils a build
+# script might call, in their plain and host/target spellings.
+# A planted CA bundle or CA directory for the CLI network calls
+# does not ride along either.
+unset CC CXX CPP AS AR LD RANLIB STRIP NM OBJCOPY OBJDUMP
+unset HOST_CC TARGET_CC HOST_CXX TARGET_CXX
+unset CC_FOR_BUILD CXX_FOR_BUILD AR_FOR_BUILD LD_FOR_BUILD
+unset SSL_CERT_FILE SSL_CERT_DIR
 # The CLI loads .env files from parent directories of the working
 # directory, not just the repo root. A .env in any ancestor could
 # set STELLAR_SEND, STELLAR_SIGN_WITH_KEY, STELLAR_AUTH_MODE or
@@ -104,7 +110,7 @@ FREELANCER_IDENTITY="freelancer"
 # match it exactly before anything is deployed, so this script can
 # never put different code on testnet than the page and the README
 # describe.
-EXPECTED_WASM_HASH="8a8c6a0cdeb282864747287fd3345eabfacae6193f93791a20ad74aec65a3f66"
+EXPECTED_WASM_HASH="552335ee1d7fcfc237d16bc2cf947fe2ca9395e788460e0c2765e45d04498f66"
 
 sha256() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -114,16 +120,16 @@ sha256() {
   fi
 }
 
-# CLI network calls get a time limit where the timeout command is
+# CLI calls get a time limit where the timeout command is
 # available, so a hung connection cannot hang the demo forever.
 # Where it is not available the demo still runs, and says so.
 if command -v timeout >/dev/null 2>&1; then
-  TIMEOUT_CMD="timeout 120"
+  TIMEOUT_BIN="timeout"
 elif command -v gtimeout >/dev/null 2>&1; then
-  TIMEOUT_CMD="gtimeout 120"
+  TIMEOUT_BIN="gtimeout"
 else
-  echo "no timeout command found; CLI network calls run without a time limit" >&2
-  TIMEOUT_CMD=""
+  echo "no timeout command found; CLI calls run without a time limit" >&2
+  TIMEOUT_BIN=""
 fi
 
 # CLI output is not echoed raw. Anything the CLI or the RPC behind
@@ -134,17 +140,28 @@ print_clean() {
   printf '%s' "$1" | tr -d '\000-\010\013\014\016-\037\177'
 }
 
-# Run the CLI with the time limit, keep stdout for the caller, and
-# print stderr only after stripping control characters.
-stellar_cli() {
+# Run the CLI with a time limit, keep stdout for the caller, and
+# print stderr only after stripping control characters. Every
+# CLI call in this script goes through here, the contract build
+# included, so build output gets the same cleaning and limit as
+# the network calls. The build passes a longer limit than the
+# network calls: a cold build compiles every dependency first.
+run_stellar() {
+  local limit="$1"; shift
   local err_file status
   err_file=$(mktemp)
-  # TIMEOUT_CMD is either empty or a command plus its seconds,
-  # set just above, so the unquoted expansion is deliberate.
-  if $TIMEOUT_CMD stellar "$@" 2>"$err_file"; then
-    status=0
+  if [ -n "$TIMEOUT_BIN" ]; then
+    if "$TIMEOUT_BIN" "$limit" stellar "$@" 2>"$err_file"; then
+      status=0
+    else
+      status=$?
+    fi
   else
-    status=$?
+    if stellar "$@" 2>"$err_file"; then
+      status=0
+    else
+      status=$?
+    fi
   fi
   if [ -s "$err_file" ]; then
     print_clean "$(cat "$err_file")" >&2
@@ -152,6 +169,10 @@ stellar_cli() {
   fi
   rm -f "$err_file"
   return "$status"
+}
+
+stellar_cli() {
+  run_stellar 120 "$@"
 }
 
 PAYER=$(stellar_cli keys address --config-dir "$CONFIG_DIR" "$PAYER_IDENTITY")
@@ -185,7 +206,7 @@ echo "Freelancer: $FREELANCER"
 echo "Token:      $TOKEN"
 
 echo "Building..."
-stellar contract build --locked --config-dir "$CONFIG_DIR"
+run_stellar 600 contract build --locked --config-dir "$CONFIG_DIR"
 
 WASM=target/wasm32v1-none/release/tahappay.wasm
 BUILT_HASH=$(sha256 "$WASM")
@@ -303,13 +324,13 @@ echo "Freelancer submits milestone 1 (proof $PROOF1)..."
 invoke "$FREELANCER_IDENTITY" submit_proof --index 0 --proof_hash "$PROOF1"
 
 echo "Payer approves milestone 1, 3 XLM released..."
-invoke "$PAYER_IDENTITY" approve --index 0
+invoke "$PAYER_IDENTITY" approve --index 0 --proof_hash "$PROOF1"
 
 echo "Freelancer submits milestone 2 (proof $PROOF2)..."
 invoke "$FREELANCER_IDENTITY" submit_proof --index 1 --proof_hash "$PROOF2"
 
 echo "Payer disputes milestone 2..."
-invoke "$PAYER_IDENTITY" dispute --index 1
+invoke "$PAYER_IDENTITY" dispute --index 1 --proof_hash "$PROOF2"
 
 echo "Both sides settle 60/40..."
 # resolve needs both signatures. The CLI signs with --source and adds

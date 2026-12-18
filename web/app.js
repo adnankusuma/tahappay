@@ -10,10 +10,24 @@
     xdr,
     scValToNative,
   } = window.StellarSdk ?? {};
-  if (!rpc) {
+  const input = document.getElementById("contract-id");
+  const button = document.getElementById("lookup-button");
+  const result = document.getElementById("result");
+
+  // Every export this page uses has to be there, not just rpc. A
+  // bundle that loads halfway would otherwise fail inside a
+  // lookup with a message about the connection, and the button
+  // would look ready when it is not.
+  const sdkReady = [rpc, Contract, TransactionBuilder, Networks, BASE_FEE,
+    Account, Address, StrKey, xdr, scValToNative]
+    .every((value) => value !== undefined && value !== null) &&
+    typeof rpc.Server === "function" &&
+    typeof rpc.Api?.isSimulationError === "function";
+  if (!sdkReady) {
     clearTimeout(window.__tahapPayLoadTimer);
-    document.getElementById("result").textContent =
+    result.textContent =
       "Could not load the bundled Stellar SDK, so job lookup is unavailable.";
+    button.disabled = true;
     throw new Error("bundled Stellar SDK missing");
   }
 
@@ -21,15 +35,11 @@
   // The wasm hash of the TahapPay contract this page knows how to
   // read, as published in the README. A look-alike contract that
   // returns a perfect job shape but runs different code is refused.
-  const EXPECTED_WASM_HASH = "8a8c6a0cdeb282864747287fd3345eabfacae6193f93791a20ad74aec65a3f66";
+  const EXPECTED_WASM_HASH = "552335ee1d7fcfc237d16bc2cf947fe2ca9395e788460e0c2765e45d04498f66";
   // A well-known unfunded account works as the simulation source; the
   // call is read-only and never submitted.
   const SIM_SOURCE = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
   const STATE_NAMES = ["Pending", "Submitted", "Disputed", "Released", "Resolved", "Refunded"];
-
-  const input = document.getElementById("contract-id");
-  const button = document.getElementById("lookup-button");
-  const result = document.getElementById("result");
 
   // The contract being read is not trusted. A look-alike contract
   // can return anything from get_job, so the whole shape is checked
@@ -69,7 +79,12 @@
     return /^0+$/.test(hex) ? "\u2014" : hex;
   }
 
-  function validateJob(job, contractId) {
+  // Time verdicts come from the ledger close time the RPC
+  // reports, not from the reader clock. A reader clock set wrong
+  // must not refuse a real job or call funding closed early. When
+  // the RPC gives no usable ledger time, the bounds below loosen
+  // and the page says the verdicts rest on the reader clock.
+  function validateJob(job, contractId, ledgerTime) {
     if (!job || typeof job !== "object") return null;
     if (!ADDRESS_RE.test(String(job.payer))) return null;
     if (!ADDRESS_RE.test(String(job.freelancer))) return null;
@@ -90,9 +105,16 @@
     const reviewWindow = asCount(job.review_window);
     if (reviewWindow === null || reviewWindow < 3600 || reviewWindow > 30 * 24 * 3600) return null;
     const deadline = asCount(job.deadline);
-    const nowSeconds = Math.floor(Date.now() / 1000);
+    const readerNow = Math.floor(Date.now() / 1000);
+    // The deadline is at most five years after creation, and the
+    // job exists at the ledger being read, so against ledger time
+    // the bound is exact. Against a reader clock it loosens by a
+    // year, because that clock may simply be wrong.
+    const deadlineBound = ledgerTime !== null && ledgerTime !== undefined
+      ? ledgerTime + 5 * 365 * 24 * 3600
+      : readerNow + 5 * 365 * 24 * 3600 + 366 * 86400;
     if (deadline === null || deadline <= 0 ||
-        deadline > nowSeconds + 5 * 365 * 24 * 3600 + 86400) return null;
+        deadline > deadlineBound) return null;
     const fundBy = asCount(job.fund_by);
     // The deadline is at most five years after creation, so a
     // fund-by or submission time at or below five years before the
@@ -122,8 +144,17 @@
         if (proof !== "\u2014" || submittedAt !== 0) return null;
       } else {
         if (proof === "\u2014" || submittedAt === 0) return null;
+        // A submission cannot be stamped after the ledger that
+        // holds it. The ledger time read here can sit a couple of
+        // ledgers either side of the job read, so a minute of
+        // slack covers that gap without trusting the reader clock.
+        // With no ledger time the bound loosens to a year past the
+        // reader clock for the same reason as the deadline bound.
+        const submittedBound = ledgerTime !== null && ledgerTime !== undefined
+          ? ledgerTime + 60
+          : readerNow + 366 * 86400;
         if (submittedAt <= earliest || submittedAt >= deadline ||
-            submittedAt > nowSeconds + 300) return null;
+            submittedAt > submittedBound) return null;
         // Milestones are delivered in order, so submission times
         // never go backwards along the list.
         if (submittedAt < lastSubmittedAt) return null;
@@ -198,8 +229,8 @@
     return cell;
   }
 
-  function render(rawJob, contractId, tokenBalance, tokenKind, ledger) {
-    const job = validateJob(rawJob, contractId);
+  function render(rawJob, contractId, tokenBalance, tokenKind, ledger, ledgerTime) {
+    const job = validateJob(rawJob, contractId, ledgerTime);
     if (!job) {
       throw refused("Refused: that contract did not return a valid TahapPay job.");
     }
@@ -217,8 +248,12 @@
       "Total " + units(job.total) + " \u00b7 " +
         (job.funded
           ? "funded"
-          : Math.floor(Date.now() / 1000) >= job.fundBy
-            ? "not funded, and the fund-by time has passed, so funding has closed"
+          : (ledgerTime ?? Math.floor(Date.now() / 1000)) >= job.fundBy
+            ? "not funded, and the fund-by time has passed" +
+              (ledgerTime === null || ledgerTime === undefined
+                ? " by your clock"
+                : "") +
+              ", so funding has closed"
             : "not funded yet") +
         " \u00b7 review window " + humanWindow(job.reviewWindow) +
         " (" + job.reviewWindow + " seconds)" +
@@ -228,6 +263,11 @@
       document.createElement("br"),
       "The RPC reports contract code matching the published TahapPay wasm hash" +
         (ledger ? " at ledger " + ledger : "") + ". " +
+        (ledgerTime === null || ledgerTime === undefined
+          ? "The RPC gave no ledger close time, so the time checks " +
+            "on this page rest on your clock. "
+          : "The time checks on this page use the ledger close " +
+            "time the RPC reports, not your clock. ") +
         "The token is " + tokenKind + " and its contract reports a balance of " +
         units(tokenBalance) + ". " +
         "Before starting work, check the contract id, the token id, " +
@@ -294,6 +334,20 @@
     }
   }
 
+  // The close time out of a getLatestLedger reply, or null when
+  // the reply carries nothing usable. The header shape matches
+  // what the demo script reads from the same RPC call.
+  function ledgerCloseTime(latest) {
+    const header = latest?.headerXdr;
+    const scpValue =
+      typeof header?.scpValue === "function" ? header.scpValue() : header?.scpValue;
+    const rawCloseTime = scpValue?.closeTime;
+    const closeTime = Number(
+      typeof rawCloseTime === "function" ? rawCloseTime() : rawCloseTime,
+    );
+    return Number.isSafeInteger(closeTime) && closeTime > 0 ? closeTime : null;
+  }
+
   // The instance entry the RPC returns must be the entry that was
   // asked for, key for key, before its executable is trusted. A
   // reply carrying some other contract entry proves nothing about
@@ -307,17 +361,20 @@
   }
 
   let lookupSeq = 0;
-  async function lookup() {
+  // Only a lookup the reader started, by click or Enter, may
+  // move focus. A lookup started from the contract id in the
+  // page address leaves focus where the reader put it.
+  async function lookup(userInitiated = false) {
     const seq = ++lookupSeq;
     const contractId = input.value.trim();
     if (!/^C[A-Z2-7]{55}$/.test(contractId)) {
       showError("That does not look like a contract id. It should start with C and be 56 characters.");
-      input.focus();
+      if (userInitiated) input.focus();
       return;
     }
     if (!StrKey.isValidContract(contractId)) {
       showError("That contract id fails its checksum. Check for a typo.");
-      input.focus();
+      if (userInitiated) input.focus();
       return;
     }
     button.disabled = true;
@@ -379,8 +436,28 @@
       }
       if (seq !== lookupSeq) return;
       checkLedger(instanceLedger, sim.latestLedger);
+      // The ledger close time the time verdicts rest on. It has
+      // to come from about the same ledger as the job read, under
+      // the same consistency check as every other reading here.
+      // A reply that cannot be fetched, or carries no usable
+      // close time, leaves ledgerTime null and the checks fall
+      // back to loosened reader-clock bounds, labelled as such.
+      // A reply from a different ledger is not a fallback case:
+      // the readings disagree, so the lookup asks for a retry.
+      let ledgerTime = null;
+      let latest = null;
+      try {
+        latest = await server.getLatestLedger();
+      } catch {
+        latest = null;
+      }
+      if (seq !== lookupSeq) return;
+      if (latest && Number.isSafeInteger(latest.sequence)) {
+        checkLedger(latest.sequence, sim.latestLedger);
+        ledgerTime = ledgerCloseTime(latest);
+      }
       const rawJob = scValToNative(sim.result.retval);
-      const checked = validateJob(rawJob, contractId);
+      const checked = validateJob(rawJob, contractId, ledgerTime);
       if (!checked) {
         throw refused("Refused: that contract did not return a valid TahapPay job.");
       }
@@ -432,7 +509,7 @@
         if (seq !== lookupSeq) return;
         checkLedger(again.latestLedger, balanceSim.latestLedger);
         if (rpc.Api.isSimulationError(again)) throw ledgerMoved();
-        const rechecked = validateJob(scValToNative(again.result.retval), contractId);
+        const rechecked = validateJob(scValToNative(again.result.retval), contractId, ledgerTime);
         const sameStates = rechecked && rechecked.funded === checked.funded &&
           rechecked.milestones.length === checked.milestones.length &&
           rechecked.milestones.every((m, i) => m.state === checked.milestones[i].state);
@@ -468,7 +545,7 @@
           "balance cannot be trusted. Try again.",
         );
       }
-      render(rawJob, contractId, tokenBalance, tokenKind, instanceLedger);
+      render(rawJob, contractId, tokenBalance, tokenKind, instanceLedger, ledgerTime);
     } catch (err) {
       if (seq !== lookupSeq) return;
       console.error(err);
@@ -480,19 +557,21 @@
       if (seq === lookupSeq) {
         button.disabled = false;
         input.disabled = false;
-        // Only take focus back when nothing else holds it. The
-        // reader may have moved on to another control or selected
-        // text while the lookup ran, and that is theirs to keep.
-        if (!document.activeElement || document.activeElement === document.body) {
+        // Only take focus back when the reader started this
+        // lookup and nothing else holds focus. The reader may
+        // have moved on to another control or selected text while
+        // the lookup ran, and that is theirs to keep.
+        if (userInitiated &&
+            (!document.activeElement || document.activeElement === document.body)) {
           input.focus();
         }
       }
     }
   }
 
-  button.addEventListener("click", lookup);
+  button.addEventListener("click", () => lookup(true));
   input.addEventListener("keydown", (event) => {
-    if (event.key === "Enter") lookup();
+    if (event.key === "Enter") lookup(true);
   });
 
   // The page is ready: stop the boot timer that would otherwise

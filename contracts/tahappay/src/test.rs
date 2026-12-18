@@ -76,11 +76,11 @@ fn happy_path_approve_releases_each_milestone() {
     assert_eq!(balance(&setup, &setup.contract), 1000);
 
     client.submit_proof(&0, &hash(&setup.env, 1));
-    client.approve(&0);
+    client.approve(&0, &hash(&setup.env, 1));
     assert_eq!(balance(&setup, &setup.freelancer), 300);
 
     client.submit_proof(&1, &hash(&setup.env, 2));
-    client.approve(&1);
+    client.approve(&1, &hash(&setup.env, 2));
     assert_eq!(balance(&setup, &setup.freelancer), 1000);
     assert_eq!(balance(&setup, &setup.contract), 0);
 }
@@ -110,10 +110,10 @@ fn dispute_freezes_then_both_sign_the_split() {
     let client = client(&setup);
     client.fund();
     client.submit_proof(&0, &hash(&setup.env, 3));
-    client.dispute(&0);
+    client.dispute(&0, &hash(&setup.env, 3));
 
     // Neither side can move disputed money alone.
-    assert_eq!(client.try_approve(&0), Err(Ok(Error::WrongState)));
+    assert_eq!(client.try_approve(&0, &hash(&setup.env, 3)), Err(Ok(Error::WrongState)));
     advance(&setup.env, 7200);
     assert_eq!(
         client.try_claim_after_window(&0),
@@ -134,7 +134,7 @@ fn resolve_rounding_dust_goes_to_payer_and_never_creates_money() {
     let client = client(&setup);
     client.fund();
     client.submit_proof(&0, &hash(&setup.env, 4));
-    client.dispute(&0);
+    client.dispute(&0, &hash(&setup.env, 4));
     let payer_before = balance(&setup, &setup.payer);
     client.resolve(&0, &3333);
     assert_eq!(balance(&setup, &setup.freelancer), 33);
@@ -150,7 +150,7 @@ fn dispute_after_window_is_too_late() {
     client.submit_proof(&0, &hash(&setup.env, 5));
     advance(&setup.env, 3600);
     assert_eq!(
-        client.try_dispute(&0),
+        client.try_dispute(&0, &hash(&setup.env, 5)),
         Err(Ok(Error::ReviewWindowClosed))
     );
 }
@@ -161,23 +161,23 @@ fn unsubmitted_milestones_come_back_after_deadline() {
     let client = client(&setup);
     client.fund();
     client.submit_proof(&0, &hash(&setup.env, 6));
-    client.approve(&0);
+    client.approve(&0, &hash(&setup.env, 6));
 
     // Too early: the freelancer still has time to deliver milestone two.
     assert_eq!(
-        client.try_reclaim_unsubmitted(),
+        client.try_reclaim_unsubmitted(&700),
         Err(Ok(Error::DeadlineNotReached))
     );
 
     advance(&setup.env, 86_400);
     let payer_before = balance(&setup, &setup.payer);
-    assert_eq!(client.reclaim_unsubmitted(), 700);
+    assert_eq!(client.reclaim_unsubmitted(&700), 700);
     assert_eq!(balance(&setup, &setup.payer), payer_before + 700);
     assert_eq!(balance(&setup, &setup.contract), 0);
 
     // A second reclaim has nothing left to take.
     assert_eq!(
-        client.try_reclaim_unsubmitted(),
+        client.try_reclaim_unsubmitted(&700),
         Err(Ok(Error::WrongState))
     );
 }
@@ -192,7 +192,7 @@ fn submitted_work_survives_the_deadline() {
     // Nothing pending, so reclaim finds nothing, and the freelancer can
     // still claim through the review window path.
     assert_eq!(
-        client.try_reclaim_unsubmitted(),
+        client.try_reclaim_unsubmitted(&0),
         Err(Ok(Error::WrongState))
     );
     client.claim_after_window(&0);
@@ -218,8 +218,8 @@ fn double_fund_and_double_release_are_rejected() {
     assert_eq!(client.try_fund(), Err(Ok(Error::AlreadyFunded)));
 
     client.submit_proof(&0, &hash(&setup.env, 10));
-    client.approve(&0);
-    assert_eq!(client.try_approve(&0), Err(Ok(Error::WrongState)));
+    client.approve(&0, &hash(&setup.env, 10));
+    assert_eq!(client.try_approve(&0, &hash(&setup.env, 10)), Err(Ok(Error::WrongState)));
     assert_eq!(
         client.try_claim_after_window(&0),
         Err(Ok(Error::WrongState))
@@ -242,9 +242,9 @@ fn bad_index_and_bad_split_are_rejected() {
     let setup = setup(&[500], 3600, 86_400);
     let client = client(&setup);
     client.fund();
-    assert_eq!(client.try_approve(&9), Err(Ok(Error::BadIndex)));
+    assert_eq!(client.try_approve(&9, &hash(&setup.env, 12)), Err(Ok(Error::BadIndex)));
     client.submit_proof(&0, &hash(&setup.env, 12));
-    client.dispute(&0);
+    client.dispute(&0, &hash(&setup.env, 12));
     assert_eq!(client.try_resolve(&0, &10_001), Err(Ok(Error::BadSplit)));
 }
 
@@ -361,7 +361,7 @@ fn submit_and_fund_at_or_after_deadline_are_rejected() {
         Err(Ok(Error::DeadlinePassed))
     );
     let payer_before = balance(&setup2, &setup2.payer);
-    assert_eq!(client2.reclaim_unsubmitted(), 500);
+    assert_eq!(client2.reclaim_unsubmitted(&500), 500);
     assert_eq!(balance(&setup2, &setup2.payer), payer_before + 500);
 
     // Funding a job whose deadline already passed is rejected too.
@@ -393,7 +393,7 @@ fn resolve_huge_amount_does_not_overflow() {
     let client = client(&setup);
     client.fund();
     client.submit_proof(&0, &hash(&setup.env, 23));
-    client.dispute(&0);
+    client.dispute(&0, &hash(&setup.env, 23));
     client.resolve(&0, &6000);
     let expected = (amount / 10_000) * 6000 + ((amount % 10_000) * 6000) / 10_000;
     assert_eq!(balance(&setup, &setup.freelancer), expected);
@@ -417,15 +417,15 @@ fn calls_without_the_right_signature_fail() {
     // Drop every mocked authorization. Each mutating call must now
     // fail instead of moving money or state.
     setup.env.mock_auths(&[]);
-    assert!(client.try_approve(&0).is_err());
-    assert!(client.try_dispute(&0).is_err());
+    assert!(client.try_approve(&0, &hash(&setup.env, 24)).is_err());
+    assert!(client.try_dispute(&0, &hash(&setup.env, 24)).is_err());
     assert!(client.try_claim_after_window(&0).is_err());
     assert!(client.try_resolve(&0, &5000).is_err());
-    assert!(client.try_reclaim_unsubmitted().is_err());
+    assert!(client.try_reclaim_unsubmitted(&500).is_err());
     assert!(client.try_submit_proof(&0, &hash(&setup.env, 25)).is_err());
     assert!(client.try_sweep_excess(&setup.payer.clone(), &1).is_err());
     assert!(client.try_sweep_token(&other.clone(), &setup.payer.clone(), &10, &10).is_err());
-    assert!(client.try_dispute_all().is_err());
+    assert!(client.try_dispute_all(&1).is_err());
     assert!(client.try_cancel_pending(&700).is_err());
     assert_eq!(balance(&setup, &setup.contract), 500);
 
@@ -481,7 +481,7 @@ fn same_proof_cannot_be_sold_twice() {
     let client = client(&setup);
     client.fund();
     client.submit_proof(&0, &hash(&setup.env, 31));
-    client.approve(&0);
+    client.approve(&0, &hash(&setup.env, 31));
     assert_eq!(
         client.try_submit_proof(&1, &hash(&setup.env, 31)),
         Err(Ok(Error::DuplicateProof))
@@ -511,7 +511,7 @@ fn stray_tokens_can_be_swept_but_escrow_cannot() {
     assert_eq!(client.sweep_excess(&setup.payer.clone(), &100), 100);
     // Milestone money is untouched by the sweep.
     assert_eq!(balance(&setup, &setup.contract), 1000);
-    client.approve(&0);
+    client.approve(&0, &hash(&setup.env, 33));
     assert_eq!(balance(&setup, &setup.freelancer), 300);
 }
 
@@ -526,12 +526,12 @@ fn later_milestone_can_be_delivered_while_earlier_is_disputed() {
     let client = client(&setup);
     client.fund();
     client.submit_proof(&0, &hash(&setup.env, 41));
-    client.dispute(&0);
+    client.dispute(&0, &hash(&setup.env, 41));
     client.submit_proof(&1, &hash(&setup.env, 42));
 
     advance(&setup.env, 7 * 24 * 3600);
     assert_eq!(
-        client.try_reclaim_unsubmitted(),
+        client.try_reclaim_unsubmitted(&0),
         Err(Ok(Error::WrongState))
     );
     client.resolve(&0, &10_000);
@@ -557,7 +557,7 @@ fn both_sides_can_cancel_pending_milestones_early() {
         client.try_submit_proof(&1, &hash(&setup.env, 44)),
         Err(Ok(Error::WrongState))
     );
-    client.approve(&0);
+    client.approve(&0, &hash(&setup.env, 43));
     assert_eq!(balance(&setup, &setup.freelancer), 300);
     assert_eq!(balance(&setup, &setup.contract), 0);
     assert_eq!(client.try_cancel_pending(&700), Err(Ok(Error::WrongState)));
@@ -570,7 +570,7 @@ fn resolve_at_the_split_extremes() {
         let client = client(&setup);
         client.fund();
         client.submit_proof(&0, &hash(&setup.env, 45));
-        client.dispute(&0);
+        client.dispute(&0, &hash(&setup.env, 45));
         let payer_before = balance(&setup, &setup.payer);
         client.resolve(&0, &bps);
         if bps == 0 {
@@ -591,7 +591,7 @@ fn reclaim_leaves_submitted_milestones_alone() {
     client.fund();
     client.submit_proof(&0, &hash(&setup.env, 46));
     advance(&setup.env, 7200);
-    assert_eq!(client.reclaim_unsubmitted(), 700);
+    assert_eq!(client.reclaim_unsubmitted(&700), 700);
     client.claim_after_window(&0);
     assert_eq!(balance(&setup, &setup.freelancer), 300);
     assert_eq!(balance(&setup, &setup.contract), 0);
@@ -728,7 +728,7 @@ fn payout_that_does_not_move_the_exact_amount_reverts() {
 
     for mode in [1u32, 2] {
         fee.set_mode(&mode);
-        assert_eq!(client.try_approve(&0), Err(Ok(Error::BadAmount)));
+        assert_eq!(client.try_approve(&0, &hash(&env, 47)), Err(Ok(Error::BadAmount)));
         assert_eq!(
             client.get_job().milestones.get_unchecked(0).state,
             MilestoneState::Submitted
@@ -738,7 +738,7 @@ fn payout_that_does_not_move_the_exact_amount_reverts() {
     }
 
     fee.set_mode(&0);
-    client.approve(&0);
+    client.approve(&0, &hash(&env, 47));
     assert_eq!(fee.balance(&freelancer), 500);
 }
 
@@ -788,7 +788,7 @@ fn dispute_all_freezes_every_open_window_at_once() {
     client.submit_proof(&0, &hash(&setup.env, 52));
     client.submit_proof(&1, &hash(&setup.env, 53));
     client.submit_proof(&2, &hash(&setup.env, 54));
-    let disputed = client.dispute_all();
+    let disputed = client.dispute_all(&3);
     assert_eq!(disputed.len(), 3);
     advance(&setup.env, 7200);
     for index in 0..3 {
@@ -798,7 +798,7 @@ fn dispute_all_freezes_every_open_window_at_once() {
         );
     }
     // Nothing left inside a window to dispute.
-    assert_eq!(client.try_dispute_all(), Err(Ok(Error::WrongState)));
+    assert_eq!(client.try_dispute_all(&0), Err(Ok(Error::WrongState)));
 }
 
 #[test]
@@ -840,7 +840,7 @@ fn one_of_two_signatures_is_not_enough() {
     let client = client(&setup);
     client.fund();
     client.submit_proof(&0, &hash(&setup.env, 55));
-    client.dispute(&0);
+    client.dispute(&0, &hash(&setup.env, 55));
 
     // Only the payer authorizes resolve: the freelancer signature is
     // missing, so the call fails and nothing moves.
@@ -1004,4 +1004,92 @@ fn fee_token_stray_rescue_needs_a_signed_credit_floor() {
     assert_eq!(fee.balance(&setup.contract), 0);
     assert_eq!(fee.balance(&setup.freelancer), 99);
     assert_eq!(balance(&setup, &setup.contract), 500);
+}
+
+#[test]
+fn approve_with_wrong_proof_hash_reverts() {
+    let setup = setup(&[500], 3600, 86_400);
+    let client = client(&setup);
+    client.fund();
+    client.submit_proof(&0, &hash(&setup.env, 61));
+    // An approval signed against a different delivery must not
+    // release this one.
+    assert_eq!(
+        client.try_approve(&0, &hash(&setup.env, 62)),
+        Err(Ok(Error::ProofMismatch))
+    );
+    assert_eq!(
+        client.get_job().milestones.get_unchecked(0).state,
+        MilestoneState::Submitted
+    );
+    assert_eq!(balance(&setup, &setup.freelancer), 0);
+    client.approve(&0, &hash(&setup.env, 61));
+    assert_eq!(balance(&setup, &setup.freelancer), 500);
+}
+
+#[test]
+fn dispute_with_wrong_proof_hash_reverts() {
+    let setup = setup(&[500], 3600, 86_400);
+    let client = client(&setup);
+    client.fund();
+    client.submit_proof(&0, &hash(&setup.env, 63));
+    assert_eq!(
+        client.try_dispute(&0, &hash(&setup.env, 64)),
+        Err(Ok(Error::ProofMismatch))
+    );
+    assert_eq!(
+        client.get_job().milestones.get_unchecked(0).state,
+        MilestoneState::Submitted
+    );
+    client.dispute(&0, &hash(&setup.env, 63));
+    assert_eq!(
+        client.get_job().milestones.get_unchecked(0).state,
+        MilestoneState::Disputed
+    );
+}
+
+#[test]
+fn reclaim_with_wrong_expected_refund_reverts() {
+    let setup = setup(&[300, 700], 3600, 86_400);
+    let client = client(&setup);
+    client.fund();
+    client.submit_proof(&0, &hash(&setup.env, 65));
+    advance(&setup.env, 86_400);
+    // Signed for both milestones coming back, but milestone one was
+    // delivered, so the refund that would execute is only 700.
+    let payer_before = balance(&setup, &setup.payer);
+    assert_eq!(
+        client.try_reclaim_unsubmitted(&1000),
+        Err(Ok(Error::BadAmount))
+    );
+    assert_eq!(balance(&setup, &setup.payer), payer_before);
+    assert_eq!(
+        client.get_job().milestones.get_unchecked(1).state,
+        MilestoneState::Pending
+    );
+    assert_eq!(client.reclaim_unsubmitted(&700), 700);
+    assert_eq!(balance(&setup, &setup.payer), payer_before + 700);
+}
+
+#[test]
+fn dispute_all_with_wrong_expected_count_reverts() {
+    let setup = setup(&[100, 200, 300], 3600, 86_400);
+    let client = client(&setup);
+    client.fund();
+    client.submit_proof(&0, &hash(&setup.env, 66));
+    client.submit_proof(&1, &hash(&setup.env, 67));
+    // Signed when one window was open; a second submission joined
+    // the set before the batch landed.
+    assert_eq!(
+        client.try_dispute_all(&1),
+        Err(Ok(Error::CountMismatch))
+    );
+    for index in 0..2 {
+        assert_eq!(
+            client.get_job().milestones.get_unchecked(index).state,
+            MilestoneState::Submitted
+        );
+    }
+    let disputed = client.dispute_all(&2);
+    assert_eq!(disputed.len(), 2);
 }

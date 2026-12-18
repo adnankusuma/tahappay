@@ -45,28 +45,47 @@ if (!nodeOk) {
     `Node 22.12 to 22.x, or 24 or newer, required; running ${process.versions.node}`,
   );
 }
-// A planted CA bundle or proxy would let one party answer for
-// both the RPC and Horizon, which defeats the cross-checks below
-// that compare the two services against each other. Refuse to run
-// with any of them set instead of trusting the answers.
-for (const name of [
-  "NODE_EXTRA_CA_CERTS",
-  "http_proxy", "https_proxy", "all_proxy",
-  "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
-]) {
-  if (name in process.env) {
-    throw new Error(`refusing to run with ${name} set; unset it and try again`);
-  }
-}
 const RPC_URL = process.env.RPC_URL ?? "https://soroban-testnet.stellar.org";
-{
-  const rpcUrl = new URL(RPC_URL);
-  const local = ["localhost", "127.0.0.1"].includes(rpcUrl.hostname);
-  if (rpcUrl.protocol !== "https:" && !local) {
-    throw new Error("RPC_URL must be https (or a local http server)");
-  }
-  if (rpcUrl.username || rpcUrl.password) {
-    throw new Error("RPC_URL must not carry credentials");
+const rpcUrl = new URL(RPC_URL);
+const localRpc = ["localhost", "127.0.0.1"].includes(rpcUrl.hostname);
+if (rpcUrl.protocol !== "https:" && !localRpc) {
+  throw new Error("RPC_URL must be https (or a local http server)");
+}
+if (rpcUrl.username || rpcUrl.password) {
+  throw new Error("RPC_URL must not carry credentials");
+}
+// Certificate checking is what keeps the RPC and Horizon answers
+// separate services instead of one party answering for both. A
+// planted CA bundle, or TLS verification switched off, would let
+// whoever sits on the connection forge either side, so both are
+// refused outright. Only the exact value 0 switches verification
+// off in Node; setting the variable to 1 leaves it on and is fine.
+if ("NODE_EXTRA_CA_CERTS" in process.env) {
+  throw new Error("refusing to run with NODE_EXTRA_CA_CERTS set; unset it and try again");
+}
+if (process.env.NODE_TLS_REJECT_UNAUTHORIZED === "0") {
+  throw new Error(
+    "refusing to run with NODE_TLS_REJECT_UNAUTHORIZED=0; unset it and try again",
+  );
+}
+// A proxy is not refused in general. For the https services this
+// script talks to, a proxy only opens a CONNECT tunnel and the
+// TLS session runs end to end through it, so the proxy cannot
+// read or forge the answers while certificate checking stays on.
+// The one case that breaks is a plaintext local RPC: that request
+// would travel unencrypted, a proxy could answer it in place of
+// the local server, and the forged RPC answers are what this
+// script signs against. Refuse proxy variables only there.
+if (rpcUrl.protocol === "http:" && localRpc) {
+  for (const name of [
+    "http_proxy", "https_proxy", "all_proxy",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+  ]) {
+    if (name in process.env) {
+      throw new Error(
+        `refusing to run with ${name} set and a plaintext local RPC_URL; unset it and try again`,
+      );
+    }
   }
 }
 const PASSPHRASE = Networks.TESTNET;
@@ -447,7 +466,7 @@ console.log("WASM hash: ", wasmHashHex);
 // web page. There is no environment override: a variable that can
 // replace the expected hash would let a stale or swapped artifact
 // deploy under a check that looks like it passed.
-const PINNED_WASM_HASH = "8a8c6a0cdeb282864747287fd3345eabfacae6193f93791a20ad74aec65a3f66";
+const PINNED_WASM_HASH = "552335ee1d7fcfc237d16bc2cf947fe2ca9395e788460e0c2765e45d04498f66";
 if (PINNED_WASM_HASH !== wasmHashHex) {
   throw new Error(
     `wasm hash ${wasmHashHex} != pinned ${PINNED_WASM_HASH}; rebuild with stellar contract build --locked`,
@@ -544,6 +563,7 @@ await invoke(
   [payer],
   "approve",
   nativeToScVal(0, { type: "u32" }),
+  proof("milestone one delivery"),
 );
 
 console.log("Milestone 2: freelancer delivers, payer disputes, both settle 60/40...");
@@ -561,6 +581,7 @@ await invoke(
   [payer],
   "dispute",
   nativeToScVal(1, { type: "u32" }),
+  proof("milestone two delivery"),
 );
 await invoke(
   contractId,

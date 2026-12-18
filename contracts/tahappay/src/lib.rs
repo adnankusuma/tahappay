@@ -49,6 +49,8 @@ pub enum Error {
     ZeroProof = 16,
     DegenerateAddress = 17,
     DuplicateProof = 18,
+    ProofMismatch = 19,
+    CountMismatch = 20,
 }
 
 #[contracttype]
@@ -294,12 +296,18 @@ impl TahapPay {
     }
 
     /// The payer is happy with the work and releases the milestone now.
-    pub fn approve(env: Env, index: u32) -> Result<(), Error> {
+    /// The signed call names the proof hash being approved, so an
+    /// approval signed against one delivery cannot land on another
+    /// delivery that reached the milestone first.
+    pub fn approve(env: Env, index: u32, proof_hash: BytesN<32>) -> Result<(), Error> {
         let mut job = Self::load(&env);
         job.payer.require_auth();
         let mut milestone = Self::milestone(&job, index)?;
         if milestone.state != MilestoneState::Submitted {
             return Err(Error::WrongState);
+        }
+        if milestone.proof_hash != proof_hash {
+            return Err(Error::ProofMismatch);
         }
         milestone.state = MilestoneState::Released;
         let amount = milestone.amount;
@@ -343,12 +351,17 @@ impl TahapPay {
 
     /// The payer disputes inside the review window. After this the
     /// milestone can only move through `resolve`, signed by both sides.
-    pub fn dispute(env: Env, index: u32) -> Result<(), Error> {
+    /// The signed call names the proof hash being disputed, for the
+    /// same reason approval does.
+    pub fn dispute(env: Env, index: u32, proof_hash: BytesN<32>) -> Result<(), Error> {
         let mut job = Self::load(&env);
         job.payer.require_auth();
         let mut milestone = Self::milestone(&job, index)?;
         if milestone.state != MilestoneState::Submitted {
             return Err(Error::WrongState);
+        }
+        if milestone.proof_hash != proof_hash {
+            return Err(Error::ProofMismatch);
         }
         let window_ends = milestone
             .submitted_at
@@ -369,14 +382,20 @@ impl TahapPay {
     /// settlement, so the payer may face several windows at once;
     /// this keeps the protective action as cheap as the batch
     /// submission it answers. Milestones whose window already ended
-    /// are skipped, and the call reverts if none could be disputed.
-    pub fn dispute_all(env: Env) -> Result<Vec<u32>, Error> {
+    /// are skipped, and the call reverts if none could be disputed
+    /// or if the count that would be disputed is not the signed
+    /// `expected_count`.
+    pub fn dispute_all(env: Env, expected_count: u32) -> Result<Vec<u32>, Error> {
         let mut job = Self::load(&env);
         job.payer.require_auth();
         let now = env.ledger().timestamp();
+        // Count first, change nothing yet. The signed call names how
+        // many milestones it disputes, so a batch signed against one
+        // set of open windows cannot land after another submission
+        // joined the set, or after a window closed and shrank it.
         let mut disputed = Vec::new(&env);
         for index in 0..job.milestones.len() {
-            let mut milestone = job.milestones.get_unchecked(index);
+            let milestone = job.milestones.get_unchecked(index);
             if milestone.state != MilestoneState::Submitted {
                 continue;
             }
@@ -385,13 +404,19 @@ impl TahapPay {
                 .checked_add(job.review_window)
                 .ok_or(Error::BadWindow)?;
             if now < window_ends {
-                milestone.state = MilestoneState::Disputed;
-                job.milestones.set(index, milestone);
                 disputed.push_back(index);
             }
         }
         if disputed.is_empty() {
             return Err(Error::WrongState);
+        }
+        if disputed.len() != expected_count {
+            return Err(Error::CountMismatch);
+        }
+        for index in disputed.iter() {
+            let mut milestone = job.milestones.get_unchecked(index);
+            milestone.state = MilestoneState::Disputed;
+            job.milestones.set(index, milestone);
         }
         Self::save(&env, &job);
         env.events()
@@ -440,8 +465,11 @@ impl TahapPay {
 
     /// After the job deadline the payer takes back every milestone that
     /// was never submitted. Submitted work is untouched: it still goes
-    /// through approval, the review window, or a dispute.
-    pub fn reclaim_unsubmitted(env: Env) -> Result<i128, Error> {
+    /// through approval, the review window, or a dispute. The signed
+    /// call names the exact refund, as the mutual cancel does, so a
+    /// reclaim signed against one set of pending milestones cannot
+    /// execute a different refund after the state moved.
+    pub fn reclaim_unsubmitted(env: Env, expected_refund: i128) -> Result<i128, Error> {
         let mut job = Self::load(&env);
         if !job.funded {
             return Err(Error::NotFunded);
@@ -464,6 +492,9 @@ impl TahapPay {
         }
         if refund == 0 {
             return Err(Error::WrongState);
+        }
+        if refund != expected_refund {
+            return Err(Error::BadAmount);
         }
         Self::save(&env, &job);
         Self::pay(&env, &job, &job.payer.clone(), refund)?;

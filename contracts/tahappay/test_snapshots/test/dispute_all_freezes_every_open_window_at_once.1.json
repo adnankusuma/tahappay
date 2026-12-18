@@ -203,7 +203,11 @@
             "contract_fn": {
               "contract_address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAK3IM",
               "function_name": "dispute_all",
-              "args": []
+              "args": [
+                {
+                  "u32": 3
+                }
+              ]
             }
           },
           "sub_invocations": []

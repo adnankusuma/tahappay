@@ -20,11 +20,16 @@ into milestones, and then takes both sides' excuses away.
 3. The freelancer delivers a milestone and anchors the hash of the
    work on-chain (the SHA-256 of a zip, a git commit, whatever the two
    sides agreed on). The hash starts the review window.
-4. The payer approves and the milestone pays out immediately. Or the
-   payer says nothing, the window runs out, and the freelancer claims
-   it without the payer. Silence can no longer be used to stall a
-   payment.
-5. If the payer disputes inside the window, that milestone freezes.
+4. The payer approves and the milestone pays out immediately. The
+   approval names the proof hash being approved, so a signature
+   collected against one delivery cannot release a different one.
+   Or the payer says nothing, the window runs out, and the
+   freelancer claims it without the payer. Silence can no longer
+   be used to stall a payment.
+5. If the payer disputes inside the window, naming the proof hash
+   being disputed, that milestone freezes. Disputing every open
+   window at once names how many milestones the batch covers, and
+   the call reverts if that count no longer matches.
    It only moves when both sides sign the same split, so neither side
    can take the money alone. A dispute does not stop the freelancer
    delivering later milestones before the deadline; delivery order
@@ -32,6 +37,8 @@ into milestones, and then takes both sides' excuses away.
    face several review windows at once.
 6. Milestones that were never submitted go back to the payer after the
    job deadline, or earlier if both sides sign a mutual cancel.
+   Both calls name the exact refund, and revert if the refund that
+   would execute is not the one that was signed.
    Submitted work is never clawed back either way.
 
 Every state change emits an event carrying the terms or the reason
@@ -57,8 +64,8 @@ or any Stellar asset the two sides already use.
 Prerequisites, with the versions the recorded demo ran on: Rust
 1.100.1 with the `wasm32v1-none` target (`rustup target add
 wasm32v1-none`), Stellar CLI 30.1.0, Node 22.12 to 22.x or 24
-or newer for the JavaScript demo, Python 3 for the web page
-server, and bash for the shell demo. Dependency versions are locked in `Cargo.lock` and
+or newer for the JavaScript demo, Python 3 for the shell demo
+and the web page server, and bash for the shell demo. Dependency versions are locked in `Cargo.lock` and
 `package-lock.json`; the commands below use `--locked` and
 `npm ci` so they do not drift.
 
@@ -66,7 +73,7 @@ server, and bash for the shell demo. Dependency versions are locked in `Cargo.lo
 cargo test --locked
 ```
 
-Thirty-one tests cover the happy path, the silent-payer claim at the exact
+Thirty-five tests cover the happy path, the silent-payer claim at the exact
 second the window ends, disputes, delivering a later milestone while
 an earlier one is disputed, mutual cancel of pending milestones,
 split rounding (dust goes to the payer, the two payouts always add
@@ -80,7 +87,11 @@ amount, the same proof hash being rejected for a second milestone,
 stray tokens being swept to an agreed recipient without touching
 escrow, a fee-skimming stray token rescued under a signed minimum
 credit, cancel and sweep reverting when the signed amount no longer
-matches the state, dispute-all freezing every open window at once,
+matches the state, approval and dispute reverting on a proof hash
+that is not the submitted one, reclaim reverting on a signed
+refund that no longer matches, dispute-all freezing every open
+window at once and reverting when the signed count no longer
+matches,
 funding after the agreed fund-by time, one of two signatures not
 enough for a both-sides call including both sweeps, a payout that a
 fee-skimming token tries to short-change reverting in full, and
@@ -102,9 +113,23 @@ npm ci
 node scripts/demo.mjs
 ```
 
+The JavaScript demo refuses some environment settings rather than
+run under them. It will not run with `NODE_EXTRA_CA_CERTS` set, or
+with `NODE_TLS_REJECT_UNAUTHORIZED` set to `0`, because a planted
+CA bundle or switched-off certificate checking would let whoever
+sits on the connection answer for both the RPC and Horizon and
+defeat the cross-checks between them. Proxy variables are allowed
+in general: for the https services the demo talks to, a proxy only
+opens a CONNECT tunnel and the TLS session runs end to end through
+it, so the proxy cannot read or forge the answers. The exception
+is a plaintext local `RPC_URL` over http, where a proxy could
+answer in place of the local server; with a local http RPC the
+demo refuses to run while any of `http_proxy`, `https_proxy`,
+`all_proxy`, `HTTP_PROXY`, `HTTPS_PROXY`, or `ALL_PROXY` is set.
+
 There is also a shell version, `scripts/demo.sh`, for anyone who
-prefers the Stellar CLI. It needs two funded testnet identities
-named `payer` and `freelancer`:
+prefers the Stellar CLI. It needs Python 3 and two funded testnet
+identities named `payer` and `freelancer`:
 
 ```bash
 stellar keys generate payer --network testnet --fund
@@ -113,31 +138,42 @@ bash scripts/demo.sh
 ```
 
 The shell demo needs Stellar CLI 30.1.0, the version the recorded
-run used. Generate the identities from a normal shell, with no
-`XDG_CONFIG_HOME` set, so they land in `.config/stellar` under your
-account home directory; that is where the script reads them from,
-by an explicit config directory taken from the passwd entry. The
-script clears `STELLAR_` variables and the `XDG_` directory
-variables from its environment, so neither can redirect it. It
-refuses to run, rather than guess, when a `.env` file sits in the
-repo root or any directory above it, when a `.stellar` entry or a
-`.cargo/config` or `.cargo/config.toml` sits in the repo root, or
-when `HOME` differs from the home directory in the passwd entry,
-because cargo, rustup, and the CLI cache still follow `HOME` even
-with the identities pinned.
+run used, and Python 3, which it uses to read the passwd entry and
+to check the job terms the CLI returns. Generate the identities
+from a normal shell, with no `XDG_CONFIG_HOME` set, so they land
+in `.config/stellar` under your account home directory; that is
+where the script reads them from, by an explicit config directory
+taken from the passwd entry. The script clears its environment
+before it does anything else: `CDPATH`, every `STELLAR_`,
+`CARGO_`, and `RUST` variable by prefix (which covers
+`RUSTFLAGS`, `RUST_LOG`, the rustc wrappers, and the cargo and
+rustup home and toolchain pointers), the `XDG_` directory
+variables, `SSL_CERT_FILE` and `SSL_CERT_DIR`, and the toolchain
+pointers a build script might call, `CC`, `CXX`, `CPP`, `AS`,
+`AR`, `LD`, `RANLIB`, `STRIP`, `NM`, `OBJCOPY`, and `OBJDUMP`,
+including their host, target, and for-build spellings. It refuses
+to run, rather than guess, when a `.env` file sits in the repo
+root or any directory above it, when a `.stellar` entry or a
+`.cargo/config` or `.cargo/config.toml` sits in the repo root,
+when the passwd entry cannot be read, when `HOME` differs from
+the home directory in the passwd entry, because cargo, rustup,
+and the CLI cache still follow `HOME` even with the identities
+pinned, when the payer and freelancer identities resolve to the
+same account, or when the built wasm hash does not match the
+published pin.
 
 A run from 18 December 2026, if you would rather inspect than deploy:
 
-- Contract: `CBKNZAFT67BOVL25HZMDA6CUJECNBGWEE5VDTUOQ7XYOAA3YHRA6PJQO`
-- Deploy: `1975cae429cffc8362b4edcd07b67c13c3f07d7c48aec3f5e0d31d0da5e21115`
-- Fund: `1023ca57724d3f5a6b0a21b0badb5276a2833340505049b9d6b81a21246a7512`
-- Submit milestone 1: `bab373bb724a3fa8adc1e6220f25304c7740a7700012dba4ccc2241fbd954d51`
-- Approve milestone 1: `b61a65469ba7d9f19f252748ed9061949812d54ef79db61d07239ddf0e275097`
-- Submit milestone 2: `fdb5d912bd116d4a999756f377f074afd669024d710ada3b77bacb48f81769d8`
-- Dispute milestone 2: `d41164c124f2285337f3bcd339a2ca204fc2e7ac1016f64f5d63bcb08f17fd38`
-- Resolve 60/40: `397f480cf9f27a797f9ad365161cddd1507fcec357895bc8894be2a082b75fd6`
+- Contract: `CDX224GAEYUB5HKL25LASMUVU7VRUURS3ORE6PTHFN7PZZTFV4ICM6WN`
+- Deploy: `0e8a09caffec67b3a98438cbc1ba144231c78554129903db432804158dc50a8e`
+- Fund: `95e7f09f9eab9915075bfd90d07dce4aaaf07b002c49c88d4df95cab0e66037c`
+- Submit milestone 1: `a7e5977d0e91aabb9065b9c5831bbfa104655848f36c8849d142deb1bdbb9a0a`
+- Approve milestone 1: `69245dcc7b4a98c54ccc955930ca428da15562a311b87eef0a836812286da0e5`
+- Submit milestone 2: `ea830fff93790be5e4426713979a81cba5e87411befc7e6454bc84415c3fd53c`
+- Dispute milestone 2: `b0108e5897088c40a155037f172f243ef8889eea9c333e21a430da4f845fede5`
+- Resolve 60/40: `7c5537098d62cc84ce7c06c3186ec63969f509fa43492f253bf5ba4dfed3463c`
 
-Contract wasm hash: `8a8c6a0cdeb282864747287fd3345eabfacae6193f93791a20ad74aec65a3f66`. The web page refuses to
+Contract wasm hash: `552335ee1d7fcfc237d16bc2cf947fe2ca9395e788460e0c2765e45d04498f66`. The web page refuses to
 render a job whose contract code does not match this hash.
 
 Milestone 1 ended Released, milestone 2 ended Resolved, and the
@@ -169,13 +205,13 @@ python3 -m http.server --directory web 8000
 | `__constructor` | payer | Creates the job with the parties, token, milestones, review window, deadline and fund-by time |
 | `fund` | payer | Moves the full amount into the contract, once |
 | `submit_proof` | freelancer | Anchors the work hash, starts the review window |
-| `approve` | payer | Releases a submitted milestone now |
+| `approve(index, proof_hash)` | payer | Releases a submitted milestone now, bound to the submitted proof hash |
 | `claim_after_window` | freelancer | Releases a submitted milestone after the window |
-| `dispute` | payer | Freezes a submitted milestone inside the window |
-| `dispute_all` | payer | Freezes every submitted milestone still inside its window |
+| `dispute(index, proof_hash)` | payer | Freezes a submitted milestone inside the window, bound to the submitted proof hash |
+| `dispute_all(expected_count)` | payer | Freezes every submitted milestone still inside its window, bound to the signed count |
 | `resolve` | payer and freelancer | Settles a dispute with an agreed split in basis points |
-| `reclaim_unsubmitted` | payer | Takes back never-submitted milestones after the deadline |
-| `cancel_pending` | payer and freelancer | Refunds never-submitted milestones early, by mutual agreement on the exact amount |
+| `reclaim_unsubmitted(expected_refund)` | payer | Takes back never-submitted milestones after the deadline, bound to the signed refund amount |
+| `cancel_pending(expected_refund)` | payer and freelancer | Refunds never-submitted milestones early, by mutual agreement on the exact amount |
 | `sweep_excess` | payer and freelancer | Sends an agreed exact amount above what open milestones owe to an agreed recipient |
 | `sweep_token` | payer and freelancer | Rescues a different asset sent to the contract by mistake, with a signed minimum the recipient must receive |
 | `get_job` | anyone | Reads the whole job in one call |
@@ -207,8 +243,8 @@ python3 -m http.server --directory web 8000
 - Contract storage is topped up toward 700,000 ledgers on every
   change, leaving at least about 650,000 ledgers, roughly five
   weeks, after the last change. That covers even the longest
-  review window. A dispute left untouched longer than that can
-  archive and need a restore before calls work again. The money is
+  review window. Any job left untouched longer than that, disputed
+  or not, can archive and need a restore before calls work again. The money is
   not lost, it is just asleep. Longer storage bumps would rent the
   contract code for months up front and make deployment far more
   expensive.
@@ -232,6 +268,15 @@ python3 -m http.server --directory web 8000
   a lower signed floor while the debit stays exact.
 - One contract per job. Deployment is cheap on Stellar, and it keeps
   every job's money and history isolated from every other job.
+- The shell demo's final checks trust the single hardcoded RPC it
+  talks to; unlike the JavaScript demo, it does not cross-check
+  them against Horizon.
+- The shell demo trusts `PATH` and the shell it runs in, including
+  any functions imported through the environment, to provide the
+  real Stellar CLI, Python 3, and core utilities.
+- The shell demo refuses to run when `HOME` differs from the
+  passwd-entry home, which is a real limitation in containers and
+  SSO setups where the two legitimately disagree.
 
 ## Licence
 

@@ -156,7 +156,11 @@
             "contract_fn": {
               "contract_address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAK3IM",
               "function_name": "reclaim_unsubmitted",
-              "args": []
+              "args": [
+                {
+                  "i128": "700"
+                }
+              ]
             }
           },
           "sub_invocations": []
