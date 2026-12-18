@@ -252,7 +252,7 @@ jobs:
           readme=$(sed -n 's/^- Contract: `\([A-Z2-7]\{56\}\)`.*/\1/p' README.md)
           submission=$(sed -n 's/^\([A-Z2-7]\{56\}\)$/\1/p' SUBMISSION.md)
           web=$(sed -n 's/.*value="\([A-Z2-7]\{56\}\)".*/\1/p' web/index.html)
-          pinned=CCB5NOYWQGUIHS2UAXMGD7VJ3JTHQCFGTBG5T2AONM5TP4F24CIGOOUY
+          pinned=CBSGVMLNNFEVSYSLSRZBPUT2PPCUV2TLGSQFR2ZXKDRGNR3J2YSCTW77
           echo "README:        $readme"
           echo "SUBMISSION.md: $submission"
           echo "web prefill:   $web"
