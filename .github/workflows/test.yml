@@ -27,12 +27,12 @@ jobs:
       # from counting test attributes in the source: a test that
       # is compiled out or filtered away must fail this job, not
       # pass quietly with fewer tests than the README claims.
-      - name: Contract tests, at least 35 passing
+      - name: Contract tests, at least 36 passing
         run: |
           cargo test --locked 2>&1 | tee /tmp/cargo-test.log
           passed=$(grep -Eo '[0-9]+ passed' /tmp/cargo-test.log | awk '{ total += $1 } END { print total + 0 }')
           echo "tests passed: $passed"
-          test "$passed" -ge 35
+          test "$passed" -ge 36
 
   # Verification runs in its own job on a fresh checkout. It never
   # runs the pull request test code first, so nothing a test does
@@ -45,6 +45,19 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+      # Nothing in the checkout may redirect the build before it
+      # starts: a cargo config can name a rustc wrapper, a .env
+      # can redirect the Stellar CLI, and a path key in the
+      # toolchain file can point rustup at a planted toolchain.
+      - name: Checkout carries no build redirect files
+        run: |
+          test ! -e .cargo/config
+          test ! -e .cargo/config.toml
+          test ! -e .env
+          if grep -Eq '^[[:space:]]*path[[:space:]]*=' rust-toolchain.toml; then
+            echo "rust-toolchain.toml carries a path key" >&2
+            exit 1
+          fi
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.100.1
@@ -124,6 +137,7 @@ jobs:
           cp scripts/demo.mjs "$guard_dir/nested/demo.mjs"
           run_demo() {
             env -u NODE_EXTRA_CA_CERTS -u NODE_TLS_REJECT_UNAUTHORIZED \
+              -u NODE_OPTIONS -u NODE_PATH \
               -u http_proxy -u https_proxy -u all_proxy \
               -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u RPC_URL \
               "$@" node "$guard_dir/nested/demo.mjs" 2>&1
@@ -156,6 +170,8 @@ jobs:
           }
           expect_refusal "NODE_TLS_REJECT_UNAUTHORIZED=0" NODE_TLS_REJECT_UNAUTHORIZED=0
           expect_refusal "NODE_EXTRA_CA_CERTS" NODE_EXTRA_CA_CERTS=/tmp/planted-ca.pem
+          expect_refusal "NODE_OPTIONS" NODE_OPTIONS=--max-old-space-size=64
+          expect_refusal "NODE_PATH" NODE_PATH=/tmp/planted-modules
           expect_refusal "proxy with plaintext local RPC" \
             https_proxy=http://127.0.0.1:9 RPC_URL=http://127.0.0.1:8000
           expect_allowed "proxy with the default https RPC" \
@@ -181,7 +197,7 @@ jobs:
           cat > "$fake_dir/stellar" <<'FAKE'
           #!/usr/bin/env bash
           printf '%s\n' "$*" >> "$FAKE_STELLAR_LOG"
-          env | grep -E '^(STELLAR_|CARGO_|RUST|SSL_CERT_|XDG_(CONFIG|DATA|CACHE|STATE)_HOME=|CDPATH=|CC=|CXX=|CPP=|AS=|AR=|LD=|RANLIB=|STRIP=|NM=|OBJCOPY=|OBJDUMP=|HOST_CC=|TARGET_CC=|HOST_CXX=|TARGET_CXX=)' \
+          env | grep -E '^(STELLAR_|CARGO_|RUST|GIT_|OPENSSL_(CONF|MODULES|ENGINES)=|SSL_CERT_|XDG_(CONFIG_HOME|DATA_HOME|CACHE_HOME|STATE_HOME|RUNTIME_DIR|CONFIG_DIRS|DATA_DIRS)=|CDPATH=|(HOST_|TARGET_)?(CC|CXX|CPP|AS|AR|LD|RANLIB|STRIP|NM|OBJCOPY|OBJDUMP)=|(CC|CXX|CPP|AS|AR|LD|RANLIB|STRIP|NM|OBJCOPY|OBJDUMP)_FOR_BUILD=)' \
             | sed 's/^/LEAK /' >> "$FAKE_STELLAR_LOG" || true
           case "$*" in
             *"keys address"*" payer") echo "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" ;;
@@ -224,7 +240,24 @@ jobs:
             CC=evil CXX=evil CPP=evil AS=evil AR=evil LD=evil \
             RANLIB=evil STRIP=evil NM=evil OBJCOPY=evil OBJDUMP=evil \
             HOST_CC=evil TARGET_CC=evil HOST_CXX=evil TARGET_CXX=evil \
+            HOST_CPP=evil HOST_AS=evil HOST_AR=evil HOST_LD=evil \
+            HOST_RANLIB=evil HOST_STRIP=evil HOST_NM=evil \
+            HOST_OBJCOPY=evil HOST_OBJDUMP=evil \
+            TARGET_CPP=evil TARGET_AS=evil TARGET_AR=evil TARGET_LD=evil \
+            TARGET_RANLIB=evil TARGET_STRIP=evil TARGET_NM=evil \
+            TARGET_OBJCOPY=evil TARGET_OBJDUMP=evil \
+            CC_FOR_BUILD=evil CXX_FOR_BUILD=evil CPP_FOR_BUILD=evil \
+            AS_FOR_BUILD=evil AR_FOR_BUILD=evil LD_FOR_BUILD=evil \
+            RANLIB_FOR_BUILD=evil STRIP_FOR_BUILD=evil NM_FOR_BUILD=evil \
+            OBJCOPY_FOR_BUILD=evil OBJDUMP_FOR_BUILD=evil \
+            GIT_CONFIG_GLOBAL=/tmp/evil GIT_DIR=/tmp/evil \
+            GIT_TEMPLATE_DIR=/tmp/evil GIT_SSH_COMMAND=evil \
+            OPENSSL_CONF=/tmp/evil.cnf OPENSSL_MODULES=/tmp/evil \
+            OPENSSL_ENGINES=/tmp/evil \
             CDPATH=/tmp/evil XDG_CONFIG_HOME=/tmp/evil \
+            XDG_DATA_HOME=/tmp/evil XDG_CACHE_HOME=/tmp/evil \
+            XDG_STATE_HOME=/tmp/evil XDG_RUNTIME_DIR=/tmp/evil \
+            XDG_CONFIG_DIRS=/tmp/evil XDG_DATA_DIRS=/tmp/evil \
             bash scripts/demo.sh 2>&1)
           printf '%s\n' "$out"
           test ! -e "$log.evil"
@@ -241,4 +274,63 @@ jobs:
             echo "terminal control characters reached the output" >&2
             exit 1
           fi
+          # Every network call must carry the pinned RPC and
+          # passphrase, and every invoke an explicit --send, so
+          # deleting a flag from any one call fails here. The
+          # resolve call must name the second signer by identity.
+          grep -q '^contract deploy ' "$log"
+          awk '/^contract (id asset|deploy|invoke) / && ($0 !~ /--rpc-url https:\/\/soroban-testnet\.stellar\.org/ || $0 !~ /--network-passphrase Test SDF Network ; September 2015/) { bad = 1 } END { exit bad }' "$log" || {
+            echo "a network call is missing the pinned RPC or passphrase:" >&2
+            cat "$log" >&2; exit 1
+          }
+          awk '/^contract invoke / && $0 !~ /--send (yes|no) / { bad = 1 } END { exit bad }' "$log" || {
+            echo "an invoke call is missing an explicit --send:" >&2
+            cat "$log" >&2; exit 1
+          }
+          grep -q -- '--send yes' "$log"
+          grep -q -- '--send no' "$log"
+          grep 'resolve --index 1' "$log" | grep -q -- '--sign-with-key freelancer' || {
+            echo "resolve call is missing --sign-with-key freelancer" >&2
+            cat "$log" >&2; exit 1
+          }
+          # The refusal guards, exercised against a copy of the
+          # repo so the planted files never touch the checkout.
+          # Each planted file, and a HOME that disagrees with the
+          # passwd entry, must stop the script before any CLI call.
+          copy_root=$(mktemp -d)
+          mkdir -p "$copy_root/repo/scripts"
+          cp scripts/demo.sh "$copy_root/repo/scripts/demo.sh"
+          expect_shell_refusal() {
+            label="$1"; pattern="$2"; shift 2
+            calls_before=$(wc -l < "$log")
+            if out=$(env PATH="$fake_dir:$PATH" \
+              FAKE_STELLAR_LOG="$log" \
+              FAKE_WASM="$fake_dir/tahappay.wasm" \
+              "$@" bash "$copy_root/repo/scripts/demo.sh" 2>&1); then
+              echo "$label: expected refusal, run succeeded" >&2; exit 1
+            fi
+            printf '%s\n' "$out" | grep -qF "$pattern" || {
+              echo "$label: expected refusal naming $pattern, got:" >&2
+              printf '%s\n' "$out" >&2; exit 1
+            }
+            test "$(wc -l < "$log")" = "$calls_before" || {
+              echo "$label: CLI was called before the refusal" >&2; exit 1
+            }
+            echo "$label: refused as expected"
+          }
+          expect_shell_refusal "HOME mismatch" "differs from the passwd-entry home" \
+            HOME=/tmp/not-the-passwd-home
+          : > "$copy_root/.env"
+          expect_shell_refusal "ancestor .env" "could redirect the CLI; refusing"
+          rm -f "$copy_root/.env"
+          mkdir -p "$copy_root/repo/.stellar"
+          expect_shell_refusal "repo .stellar" "could redirect identities; refusing"
+          rmdir "$copy_root/repo/.stellar"
+          mkdir -p "$copy_root/repo/.cargo"
+          : > "$copy_root/repo/.cargo/config"
+          expect_shell_refusal "repo .cargo/config" "could redirect the build; refusing"
+          rm -f "$copy_root/repo/.cargo/config"
+          : > "$copy_root/repo/.cargo/config.toml"
+          expect_shell_refusal "repo .cargo/config.toml" "could redirect the build; refusing"
+          rm -rf "$copy_root"
           rm -rf "$fake_dir"

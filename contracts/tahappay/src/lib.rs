@@ -50,7 +50,7 @@ pub enum Error {
     DegenerateAddress = 17,
     DuplicateProof = 18,
     ProofMismatch = 19,
-    CountMismatch = 20,
+    SetMismatch = 20,
 }
 
 #[contracttype]
@@ -382,17 +382,24 @@ impl TahapPay {
     /// settlement, so the payer may face several windows at once;
     /// this keeps the protective action as cheap as the batch
     /// submission it answers. Milestones whose window already ended
-    /// are skipped, and the call reverts if none could be disputed
-    /// or if the count that would be disputed is not the signed
-    /// `expected_count`.
-    pub fn dispute_all(env: Env, expected_count: u32) -> Result<Vec<u32>, Error> {
+    /// are skipped. The signed call names the exact set of indexes
+    /// it disputes, in ascending order, and the call reverts unless
+    /// the set that would be disputed is exactly that set. A count
+    /// alone would not bind the set: a batch signed for milestones
+    /// 0 and 1 could otherwise land after milestone 2 was submitted
+    /// and milestone 0 left its window, and freeze 1 and 2 instead.
+    /// When nothing can be disputed the call reverts with WrongState
+    /// whatever `expected_indexes` holds, empty included, so an
+    /// empty signed set never reads as a successful no-op dispute.
+    pub fn dispute_all(env: Env, expected_indexes: Vec<u32>) -> Result<Vec<u32>, Error> {
         let mut job = Self::load(&env);
         job.payer.require_auth();
         let now = env.ledger().timestamp();
-        // Count first, change nothing yet. The signed call names how
-        // many milestones it disputes, so a batch signed against one
-        // set of open windows cannot land after another submission
-        // joined the set, or after a window closed and shrank it.
+        // Work out the set first, change nothing yet. The signed
+        // call names the exact indexes it disputes, so a batch
+        // signed against one set of open windows cannot land on a
+        // different set of the same size after another submission
+        // joined and an older window closed.
         let mut disputed = Vec::new(&env);
         for index in 0..job.milestones.len() {
             let milestone = job.milestones.get_unchecked(index);
@@ -410,8 +417,13 @@ impl TahapPay {
         if disputed.is_empty() {
             return Err(Error::WrongState);
         }
-        if disputed.len() != expected_count {
-            return Err(Error::CountMismatch);
+        if disputed.len() != expected_indexes.len()
+            || disputed
+                .iter()
+                .zip(expected_indexes.iter())
+                .any(|(actual, expected)| actual != expected)
+        {
+            return Err(Error::SetMismatch);
         }
         for index in disputed.iter() {
             let mut milestone = job.milestones.get_unchecked(index);

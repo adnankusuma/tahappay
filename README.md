@@ -28,8 +28,9 @@ into milestones, and then takes both sides' excuses away.
    be used to stall a payment.
 5. If the payer disputes inside the window, naming the proof hash
    being disputed, that milestone freezes. Disputing every open
-   window at once names how many milestones the batch covers, and
-   the call reverts if that count no longer matches.
+   window at once names the exact set of milestone indexes the
+   batch covers, and the call reverts if the set still inside
+   its window is not exactly that set.
    It only moves when both sides sign the same split, so neither side
    can take the money alone. A dispute does not stop the freelancer
    delivering later milestones before the deadline; delivery order
@@ -73,7 +74,7 @@ and the web page server, and bash for the shell demo. Dependency versions are lo
 cargo test --locked
 ```
 
-Thirty-five tests cover the happy path, the silent-payer claim at the exact
+Thirty-six tests cover the happy path, the silent-payer claim at the exact
 second the window ends, disputes, delivering a later milestone while
 an earlier one is disputed, mutual cancel of pending milestones,
 split rounding (dust goes to the payer, the two payouts always add
@@ -90,8 +91,9 @@ credit, cancel and sweep reverting when the signed amount no longer
 matches the state, approval and dispute reverting on a proof hash
 that is not the submitted one, reclaim reverting on a signed
 refund that no longer matches, dispute-all freezing every open
-window at once and reverting when the signed count no longer
-matches,
+window at once and reverting when the signed index set no longer
+matches, including a signed set that would slide to a different
+set of the same size,
 funding after the agreed fund-by time, one of two signatures not
 enough for a both-sides call including both sweeps, a payout that a
 fee-skimming token tries to short-change reverting in full, and
@@ -118,7 +120,14 @@ run under them. It will not run with `NODE_EXTRA_CA_CERTS` set, or
 with `NODE_TLS_REJECT_UNAUTHORIZED` set to `0`, because a planted
 CA bundle or switched-off certificate checking would let whoever
 sits on the connection answer for both the RPC and Horizon and
-defeat the cross-checks between them. Proxy variables are allowed
+defeat the cross-checks between them. It also refuses with
+`NODE_OPTIONS` or `NODE_PATH` set, with any value, because those
+can preload code and steer module resolution for the SDK
+dependencies; Node applies them before the script starts, so the
+refusal stops the demo signing under them rather than undoing
+them. Redirects are refused too: the demo's own Horizon and
+friendbot requests and its RPC client follow none, so the
+servers it names are the servers that answer. Proxy variables are allowed
 in general: for the https services the demo talks to, a proxy only
 opens a CONNECT tunnel and the TLS session runs end to end through
 it, so the proxy cannot read or forge the answers. The exception
@@ -145,13 +154,18 @@ in `.config/stellar` under your account home directory; that is
 where the script reads them from, by an explicit config directory
 taken from the passwd entry. The script clears its environment
 before it does anything else: `CDPATH`, every `STELLAR_`,
-`CARGO_`, and `RUST` variable by prefix (which covers
-`RUSTFLAGS`, `RUST_LOG`, the rustc wrappers, and the cargo and
-rustup home and toolchain pointers), the `XDG_` directory
-variables, `SSL_CERT_FILE` and `SSL_CERT_DIR`, and the toolchain
-pointers a build script might call, `CC`, `CXX`, `CPP`, `AS`,
-`AR`, `LD`, `RANLIB`, `STRIP`, `NM`, `OBJCOPY`, and `OBJDUMP`,
-including their host, target, and for-build spellings. It refuses
+`CARGO_`, `RUST`, and `GIT_` variable by prefix (which covers
+`RUSTFLAGS`, `RUST_LOG`, the rustc wrappers, the cargo and
+rustup home and toolchain pointers, and the git config, hook,
+and template pointers), the XDG base directory variables
+`XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`,
+`XDG_STATE_HOME`, `XDG_RUNTIME_DIR`, `XDG_CONFIG_DIRS`, and
+`XDG_DATA_DIRS`, `SSL_CERT_FILE` and `SSL_CERT_DIR`,
+`OPENSSL_CONF`, `OPENSSL_MODULES`, and `OPENSSL_ENGINES`, and
+the toolchain pointers a build script might call, `CC`, `CXX`,
+`CPP`, `AS`, `AR`, `LD`, `RANLIB`, `STRIP`, `NM`, `OBJCOPY`,
+and `OBJDUMP`, each in its plain, `HOST_`, `TARGET_`, and
+`_FOR_BUILD` spellings. It refuses
 to run, rather than guess, when a `.env` file sits in the repo
 root or any directory above it, when a `.stellar` entry or a
 `.cargo/config` or `.cargo/config.toml` sits in the repo root,
@@ -164,16 +178,16 @@ published pin.
 
 A run from 18 December 2026, if you would rather inspect than deploy:
 
-- Contract: `CDX224GAEYUB5HKL25LASMUVU7VRUURS3ORE6PTHFN7PZZTFV4ICM6WN`
-- Deploy: `0e8a09caffec67b3a98438cbc1ba144231c78554129903db432804158dc50a8e`
-- Fund: `95e7f09f9eab9915075bfd90d07dce4aaaf07b002c49c88d4df95cab0e66037c`
-- Submit milestone 1: `a7e5977d0e91aabb9065b9c5831bbfa104655848f36c8849d142deb1bdbb9a0a`
-- Approve milestone 1: `69245dcc7b4a98c54ccc955930ca428da15562a311b87eef0a836812286da0e5`
-- Submit milestone 2: `ea830fff93790be5e4426713979a81cba5e87411befc7e6454bc84415c3fd53c`
-- Dispute milestone 2: `b0108e5897088c40a155037f172f243ef8889eea9c333e21a430da4f845fede5`
-- Resolve 60/40: `7c5537098d62cc84ce7c06c3186ec63969f509fa43492f253bf5ba4dfed3463c`
+- Contract: `CBJR3PVLA6BXTUE5IKVILMSOJCTC6JAGRVVNIJRG7UJ2ZQP5GJ6NBS4X`
+- Deploy: `6b4a859e54d8a3bc9bf435dd4772223471281258f2e62251d10a5a4a579f3a35`
+- Fund: `10f3088e206695eacab011e8af48c786d8d6c376099a31d0a448d5776b0f72f9`
+- Submit milestone 1: `36be1b21f78acf882fc8b79aa7a3d6e14092489a54f510b1ca22def1bd69f3e9`
+- Approve milestone 1: `776154d4eb27eeff1f55b0d785829db40da765af4dd9d59963f885476f1065c5`
+- Submit milestone 2: `81d41aee94e8b919f619bc79d7eaf5d895343ec2d825a646bd8c18a6ec73ec51`
+- Dispute milestone 2: `84f171341966f490506d814959749201c61a50468a86568c204dfe42c0c3bb63`
+- Resolve 60/40: `562029a984334610344d05cf86107e62a25b274c59b8ce90c8a821c3ace41d0c`
 
-Contract wasm hash: `552335ee1d7fcfc237d16bc2cf947fe2ca9395e788460e0c2765e45d04498f66`. The web page refuses to
+Contract wasm hash: `fb7ce6cd0b73bd5d2f57f13802e39d6a9cc08f761c0cadbcec8e7a26744666c3`. The web page refuses to
 render a job whose contract code does not match this hash.
 
 Milestone 1 ended Released, milestone 2 ended Resolved, and the
@@ -208,7 +222,7 @@ python3 -m http.server --directory web 8000
 | `approve(index, proof_hash)` | payer | Releases a submitted milestone now, bound to the submitted proof hash |
 | `claim_after_window` | freelancer | Releases a submitted milestone after the window |
 | `dispute(index, proof_hash)` | payer | Freezes a submitted milestone inside the window, bound to the submitted proof hash |
-| `dispute_all(expected_count)` | payer | Freezes every submitted milestone still inside its window, bound to the signed count |
+| `dispute_all(expected_indexes)` | payer | Freezes every submitted milestone still inside its window, bound to the exact signed set of indexes |
 | `resolve` | payer and freelancer | Settles a dispute with an agreed split in basis points |
 | `reclaim_unsubmitted(expected_refund)` | payer | Takes back never-submitted milestones after the deadline, bound to the signed refund amount |
 | `cancel_pending(expected_refund)` | payer and freelancer | Refunds never-submitted milestones early, by mutual agreement on the exact amount |

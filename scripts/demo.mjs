@@ -63,6 +63,17 @@ if (rpcUrl.username || rpcUrl.password) {
 if ("NODE_EXTRA_CA_CERTS" in process.env) {
   throw new Error("refusing to run with NODE_EXTRA_CA_CERTS set; unset it and try again");
 }
+// NODE_OPTIONS can preload code and change how Node itself runs,
+// and NODE_PATH can steer module resolution for the SDK
+// dependencies. Both are refused when present with any value.
+// Node has already applied them by the time this runs, so the
+// refusal cannot undo a preload; it stops the demo signing
+// anything under settings it did not choose.
+for (const name of ["NODE_OPTIONS", "NODE_PATH"]) {
+  if (name in process.env) {
+    throw new Error(`refusing to run with ${name} set; unset it and try again`);
+  }
+}
 if (process.env.NODE_TLS_REJECT_UNAUTHORIZED === "0") {
   throw new Error(
     "refusing to run with NODE_TLS_REJECT_UNAUTHORIZED=0; unset it and try again",
@@ -91,6 +102,12 @@ if (rpcUrl.protocol === "http:" && localRpc) {
 const PASSPHRASE = Networks.TESTNET;
 const NATIVE_TOKEN_ID = Asset.native().contractId(PASSPHRASE);
 const server = new rpc.Server(RPC_URL, { timeout: 15000 });
+// The RPC endpoint the user named is the one that answers. A
+// redirect would hand the requests, and the answers this script
+// signs against, to a different server, so the SDK client is told
+// to follow none. SDK 17.5.0 honours maxRedirects through the
+// client defaults.
+server.httpClient.defaults.maxRedirects = 0;
 
 const payer = Keypair.random();
 const freelancer = Keypair.random();
@@ -98,7 +115,7 @@ const freelancer = Keypair.random();
 async function fundFromFriendbot(keypair) {
   const res = await fetch(
     `https://friendbot.stellar.org/?addr=${keypair.publicKey()}`,
-    { signal: AbortSignal.timeout(15000) },
+    { signal: AbortSignal.timeout(15000), redirect: "error" },
   );
   if (!res.ok) throw new Error(`friendbot failed for ${keypair.publicKey()}`);
 }
@@ -155,8 +172,10 @@ function checkAuthEntry(entry, expected, allowSubInvocations = false) {
     args.some((arg, i) => arg !== expected.args[i])
   ) {
     throw new Error(
-      `refusing to sign auth entry for ${contract}.${call.functionName}, ` +
-        `expected ${expected.contract}.${expected.method} with the same arguments`,
+      `refusing to sign auth entry for ${contract}.` +
+        `${JSON.stringify(String(call.functionName))}, expected ` +
+        `${expected.contract}.${JSON.stringify(expected.method)} ` +
+        `with the same arguments`,
     );
   }
   // Address credentials are signed separately and could be
@@ -178,7 +197,8 @@ function checkAuthEntry(entry, expected, allowSubInvocations = false) {
       subs.some((sub) => sub.name !== "transfer" || sub.contract !== NATIVE_TOKEN_ID)
     ) {
       throw new Error(
-        `refusing to sign auth entry with sub-invocations: ${subs.map((s) => `${s.contract}.${s.name}`)}`,
+        `refusing to sign auth entry with sub-invocations: ` +
+          `${subs.map((s) => `${s.contract}.${JSON.stringify(String(s.name))}`)}`,
       );
     }
   }
@@ -282,6 +302,7 @@ async function send(tx, signers) {
   {
     const res = await fetch("https://horizon-testnet.stellar.org/ledgers?order=desc&limit=1", {
       signal: AbortSignal.timeout(15000),
+      redirect: "error",
     });
     if (!res.ok) throw new Error("Horizon latest ledger check failed");
     const horizonLatest = (await res.json())._embedded.records[0];
@@ -418,7 +439,7 @@ async function send(tx, signers) {
   for (let attempt = 0; attempt < 15 && !horizon; attempt++) {
     const res = await fetch(
       `https://horizon-testnet.stellar.org/transactions/${expectedHash}`,
-      { signal: AbortSignal.timeout(15000) },
+      { signal: AbortSignal.timeout(15000), redirect: "error" },
     );
     if (res.ok) horizon = await res.json();
     else await new Promise((resolve) => setTimeout(resolve, 1000));
@@ -466,7 +487,7 @@ console.log("WASM hash: ", wasmHashHex);
 // web page. There is no environment override: a variable that can
 // replace the expected hash would let a stale or swapped artifact
 // deploy under a check that looks like it passed.
-const PINNED_WASM_HASH = "552335ee1d7fcfc237d16bc2cf947fe2ca9395e788460e0c2765e45d04498f66";
+const PINNED_WASM_HASH = "fb7ce6cd0b73bd5d2f57f13802e39d6a9cc08f761c0cadbcec8e7a26744666c3";
 if (PINNED_WASM_HASH !== wasmHashHex) {
   throw new Error(
     `wasm hash ${wasmHashHex} != pinned ${PINNED_WASM_HASH}; rebuild with stellar contract build --locked`,

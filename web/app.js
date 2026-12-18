@@ -21,8 +21,24 @@
   const sdkReady = [rpc, Contract, TransactionBuilder, Networks, BASE_FEE,
     Account, Address, StrKey, xdr, scValToNative]
     .every((value) => value !== undefined && value !== null) &&
-    typeof rpc.Server === "function" &&
-    typeof rpc.Api?.isSimulationError === "function";
+    typeof rpc?.Server === "function" &&
+    typeof rpc?.Api?.isSimulationError === "function" &&
+    typeof Contract === "function" &&
+    typeof TransactionBuilder === "function" &&
+    typeof Account === "function" &&
+    typeof scValToNative === "function" &&
+    typeof Networks?.TESTNET === "string" && Networks.TESTNET.length > 0 &&
+    typeof Address === "function" &&
+    typeof Address?.fromString === "function" &&
+    typeof Address?.prototype?.toScAddress === "function" &&
+    typeof Address?.prototype?.toScVal === "function" &&
+    typeof StrKey?.isValidEd25519PublicKey === "function" &&
+    typeof StrKey?.isValidContract === "function" &&
+    typeof xdr?.LedgerKey?.contractData === "function" &&
+    typeof xdr?.LedgerKeyContractData === "function" &&
+    typeof xdr?.ScVal?.scvLedgerKeyContractInstance === "function" &&
+    xdr?.ContractDataDurability?.persistent !== undefined &&
+    xdr?.ContractDataDurability?.persistent !== null;
   if (!sdkReady) {
     clearTimeout(window.__tahapPayLoadTimer);
     result.textContent =
@@ -35,7 +51,7 @@
   // The wasm hash of the TahapPay contract this page knows how to
   // read, as published in the README. A look-alike contract that
   // returns a perfect job shape but runs different code is refused.
-  const EXPECTED_WASM_HASH = "552335ee1d7fcfc237d16bc2cf947fe2ca9395e788460e0c2765e45d04498f66";
+  const EXPECTED_WASM_HASH = "fb7ce6cd0b73bd5d2f57f13802e39d6a9cc08f761c0cadbcec8e7a26744666c3";
   // A well-known unfunded account works as the simulation source; the
   // call is read-only and never submitted.
   const SIM_SOURCE = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
@@ -108,10 +124,13 @@
     const readerNow = Math.floor(Date.now() / 1000);
     // The deadline is at most five years after creation, and the
     // job exists at the ledger being read, so against ledger time
-    // the bound is exact. Against a reader clock it loosens by a
-    // year, because that clock may simply be wrong.
+    // the bound is five years plus the same minute of slack the
+    // submitted-at bound gets, because the ledger time read here
+    // can sit a couple of ledgers either side of the job read.
+    // Against a reader clock it loosens by a year, because that
+    // clock may simply be wrong.
     const deadlineBound = ledgerTime !== null && ledgerTime !== undefined
-      ? ledgerTime + 5 * 365 * 24 * 3600
+      ? ledgerTime + 5 * 365 * 24 * 3600 + 60
       : readerNow + 5 * 365 * 24 * 3600 + 366 * 86400;
     if (deadline === null || deadline <= 0 ||
         deadline > deadlineBound) return null;
@@ -264,7 +283,7 @@
       "The RPC reports contract code matching the published TahapPay wasm hash" +
         (ledger ? " at ledger " + ledger : "") + ". " +
         (ledgerTime === null || ledgerTime === undefined
-          ? "The RPC gave no ledger close time, so the time checks " +
+          ? "The RPC gave no usable ledger close time, so the time checks " +
             "on this page rest on your clock. "
           : "The time checks on this page use the ledger close " +
             "time the RPC reports, not your clock. ") +
@@ -336,7 +355,14 @@
 
   // The close time out of a getLatestLedger reply, or null when
   // the reply carries nothing usable. The header shape matches
-  // what the demo script reads from the same RPC call.
+  // what the demo script reads from the same RPC call. A time
+  // that cannot be a real ledger close is not usable either:
+  // near zero, before Stellar existed, in milliseconds instead
+  // of seconds, or far ahead of the reader clock. Those fall
+  // back to the labelled reader-clock checks instead of driving
+  // the time verdicts. The far-future margin is a year, the same
+  // loosening the reader-clock bounds get, so a reader clock a
+  // little behind does not throw a real close time away.
   function ledgerCloseTime(latest) {
     const header = latest?.headerXdr;
     const scpValue =
@@ -345,7 +371,22 @@
     const closeTime = Number(
       typeof rawCloseTime === "function" ? rawCloseTime() : rawCloseTime,
     );
-    return Number.isSafeInteger(closeTime) && closeTime > 0 ? closeTime : null;
+    if (!Number.isSafeInteger(closeTime)) return null;
+    // The SDK also returns the reply closeTime field beside the
+    // header. When both are there they must agree exactly; a
+    // reply whose two copies differ, or whose field is not a
+    // whole number of seconds, is not trusted for time verdicts.
+    if (latest?.closeTime !== undefined && latest?.closeTime !== null) {
+      const fieldTime = Number(latest.closeTime);
+      if (!Number.isSafeInteger(fieldTime) || fieldTime !== closeTime) {
+        return null;
+      }
+    }
+    const readerNow = Math.floor(Date.now() / 1000);
+    if (closeTime < 1_400_000_000 || closeTime > readerNow + 366 * 86400) {
+      return null;
+    }
+    return closeTime;
   }
 
   // The instance entry the RPC returns must be the entry that was
@@ -558,10 +599,16 @@
         button.disabled = false;
         input.disabled = false;
         // Only take focus back when the reader started this
-        // lookup and nothing else holds focus. The reader may
-        // have moved on to another control or selected text while
-        // the lookup ran, and that is theirs to keep.
+        // lookup, nothing else holds focus, and no text is
+        // selected. The reader may have moved on to another
+        // control or selected text while the lookup ran, and
+        // that is theirs to keep.
+        const selection =
+          typeof window.getSelection === "function"
+            ? window.getSelection()
+            : null;
         if (userInitiated &&
+            (!selection || selection.isCollapsed) &&
             (!document.activeElement || document.activeElement === document.body)) {
           input.focus();
         }

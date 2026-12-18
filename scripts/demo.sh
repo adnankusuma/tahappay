@@ -24,13 +24,15 @@ cd -- "$(dirname "$0")/.."
 # over a command substitution, a failing env or sed would silently
 # produce an empty list and the script would carry on with the
 # planted variables still set.
-# The same sweep covers CARGO_ and RUST variables by prefix, not
-# by a list of names. Cargo and rustc read dozens of them, wrappers,
-# linker and flag settings, home and toolchain pointers, log
-# settings, and a name list would miss the next one. A planted
-# value in any of them could run code during the contract build
-# or swap the compiler under it.
-PLANTED_VARS=$(env | sed -n 's/^\(STELLAR_[A-Za-z0-9_]*\|CARGO_[A-Za-z0-9_]*\|RUST[A-Za-z0-9_]*\)=.*/\1/p')
+# The same sweep covers CARGO_, RUST, and GIT_ variables by
+# prefix, not by a list of names. Cargo and rustc read dozens of
+# them, wrappers, linker and flag settings, home and toolchain
+# pointers, log settings, and a name list would miss the next
+# one. A planted value in any of them could run code during the
+# contract build or swap the compiler under it. GIT_ variables
+# can point git at other config, hooks, and template directories,
+# which cargo and the CLI may run into while fetching or building.
+PLANTED_VARS=$(env | sed -n 's/^\(STELLAR_[A-Za-z0-9_]*\|CARGO_[A-Za-z0-9_]*\|RUST[A-Za-z0-9_]*\|GIT_[A-Za-z0-9_]*\)=.*/\1/p')
 for var in $PLANTED_VARS; do
   unset "$var"
 done
@@ -38,15 +40,26 @@ done
 # when it is set, so a planted value could point the demo at a
 # different set of identities than the ones in the home directory.
 unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME
+unset XDG_RUNTIME_DIR XDG_CONFIG_DIRS XDG_DATA_DIRS
 # Toolchain pointers the prefix sweep does not cover get named
 # here: the C compiler, linker, archiver and binutils a build
-# script might call, in their plain and host/target spellings.
+# script might call, in their plain, host, target, and
+# for-build spellings.
 # A planted CA bundle or CA directory for the CLI network calls
 # does not ride along either.
 unset CC CXX CPP AS AR LD RANLIB STRIP NM OBJCOPY OBJDUMP
-unset HOST_CC TARGET_CC HOST_CXX TARGET_CXX
-unset CC_FOR_BUILD CXX_FOR_BUILD AR_FOR_BUILD LD_FOR_BUILD
+unset HOST_CC HOST_CXX HOST_CPP HOST_AS HOST_AR HOST_LD
+unset HOST_RANLIB HOST_STRIP HOST_NM HOST_OBJCOPY HOST_OBJDUMP
+unset TARGET_CC TARGET_CXX TARGET_CPP TARGET_AS TARGET_AR TARGET_LD
+unset TARGET_RANLIB TARGET_STRIP TARGET_NM TARGET_OBJCOPY TARGET_OBJDUMP
+unset CC_FOR_BUILD CXX_FOR_BUILD CPP_FOR_BUILD AS_FOR_BUILD
+unset AR_FOR_BUILD LD_FOR_BUILD RANLIB_FOR_BUILD STRIP_FOR_BUILD
+unset NM_FOR_BUILD OBJCOPY_FOR_BUILD OBJDUMP_FOR_BUILD
 unset SSL_CERT_FILE SSL_CERT_DIR
+# OpenSSL reads its config, module, and engine paths from these.
+# A planted config or engine could load code into the CLI network
+# calls or change how certificates are checked.
+unset OPENSSL_CONF OPENSSL_MODULES OPENSSL_ENGINES
 # The CLI loads .env files from parent directories of the working
 # directory, not just the repo root. A .env in any ancestor could
 # set STELLAR_SEND, STELLAR_SIGN_WITH_KEY, STELLAR_AUTH_MODE or
@@ -110,7 +123,7 @@ FREELANCER_IDENTITY="freelancer"
 # match it exactly before anything is deployed, so this script can
 # never put different code on testnet than the page and the README
 # describe.
-EXPECTED_WASM_HASH="552335ee1d7fcfc237d16bc2cf947fe2ca9395e788460e0c2765e45d04498f66"
+EXPECTED_WASM_HASH="fb7ce6cd0b73bd5d2f57f13802e39d6a9cc08f761c0cadbcec8e7a26744666c3"
 
 sha256() {
   if command -v sha256sum >/dev/null 2>&1; then

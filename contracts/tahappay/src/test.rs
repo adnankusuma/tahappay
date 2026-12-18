@@ -425,7 +425,7 @@ fn calls_without_the_right_signature_fail() {
     assert!(client.try_submit_proof(&0, &hash(&setup.env, 25)).is_err());
     assert!(client.try_sweep_excess(&setup.payer.clone(), &1).is_err());
     assert!(client.try_sweep_token(&other.clone(), &setup.payer.clone(), &10, &10).is_err());
-    assert!(client.try_dispute_all(&1).is_err());
+    assert!(client.try_dispute_all(&Vec::from_array(&setup.env, [0u32])).is_err());
     assert!(client.try_cancel_pending(&700).is_err());
     assert_eq!(balance(&setup, &setup.contract), 500);
 
@@ -788,7 +788,7 @@ fn dispute_all_freezes_every_open_window_at_once() {
     client.submit_proof(&0, &hash(&setup.env, 52));
     client.submit_proof(&1, &hash(&setup.env, 53));
     client.submit_proof(&2, &hash(&setup.env, 54));
-    let disputed = client.dispute_all(&3);
+    let disputed = client.dispute_all(&Vec::from_array(&setup.env, [0u32, 1, 2]));
     assert_eq!(disputed.len(), 3);
     advance(&setup.env, 7200);
     for index in 0..3 {
@@ -798,7 +798,12 @@ fn dispute_all_freezes_every_open_window_at_once() {
         );
     }
     // Nothing left inside a window to dispute.
-    assert_eq!(client.try_dispute_all(&0), Err(Ok(Error::WrongState)));
+    // Nothing disputable is WrongState even for an empty signed
+    // set, never a successful no-op.
+    assert_eq!(
+        client.try_dispute_all(&Vec::new(&setup.env)),
+        Err(Ok(Error::WrongState))
+    );
 }
 
 #[test]
@@ -1072,17 +1077,25 @@ fn reclaim_with_wrong_expected_refund_reverts() {
 }
 
 #[test]
-fn dispute_all_with_wrong_expected_count_reverts() {
+fn dispute_all_with_wrong_expected_set_reverts() {
     let setup = setup(&[100, 200, 300], 3600, 86_400);
     let client = client(&setup);
     client.fund();
     client.submit_proof(&0, &hash(&setup.env, 66));
     client.submit_proof(&1, &hash(&setup.env, 67));
     // Signed when one window was open; a second submission joined
-    // the set before the batch landed.
+    // the set before the batch landed. The same indexes in the
+    // wrong order, or with one repeated, are not the signed set
+    // either.
+    for expected in [[0u32, 0], [1, 0]] {
+        assert_eq!(
+            client.try_dispute_all(&Vec::from_array(&setup.env, expected)),
+            Err(Ok(Error::SetMismatch))
+        );
+    }
     assert_eq!(
-        client.try_dispute_all(&1),
-        Err(Ok(Error::CountMismatch))
+        client.try_dispute_all(&Vec::from_array(&setup.env, [0u32])),
+        Err(Ok(Error::SetMismatch))
     );
     for index in 0..2 {
         assert_eq!(
@@ -1090,6 +1103,45 @@ fn dispute_all_with_wrong_expected_count_reverts() {
             MilestoneState::Submitted
         );
     }
-    let disputed = client.dispute_all(&2);
+    let disputed = client.dispute_all(&Vec::from_array(&setup.env, [0u32, 1]));
     assert_eq!(disputed.len(), 2);
+}
+
+#[test]
+fn dispute_all_signed_set_cannot_slide_to_a_same_size_set() {
+    // The batch is signed for milestones 0 and 1. Before it lands,
+    // milestone 2 is submitted and milestone 0 leaves its review
+    // window, so the disputable set is now 1 and 2: same size,
+    // different milestones. The signed set must revert and freeze
+    // nothing; only the set that is actually open can be disputed.
+    let setup = setup(&[100, 200, 300], 3600, 86_400);
+    let client = client(&setup);
+    client.fund();
+    client.submit_proof(&0, &hash(&setup.env, 70));
+    advance(&setup.env, 1800);
+    client.submit_proof(&1, &hash(&setup.env, 71));
+    client.submit_proof(&2, &hash(&setup.env, 72));
+    advance(&setup.env, 1800);
+    assert_eq!(
+        client.try_dispute_all(&Vec::from_array(&setup.env, [0u32, 1])),
+        Err(Ok(Error::SetMismatch))
+    );
+    for index in 0..3 {
+        assert_eq!(
+            client.get_job().milestones.get_unchecked(index).state,
+            MilestoneState::Submitted
+        );
+    }
+    let disputed = client.dispute_all(&Vec::from_array(&setup.env, [1u32, 2]));
+    assert_eq!(disputed, Vec::from_array(&setup.env, [1u32, 2]));
+    assert_eq!(
+        client.get_job().milestones.get_unchecked(0).state,
+        MilestoneState::Submitted
+    );
+    for index in 1..3 {
+        assert_eq!(
+            client.get_job().milestones.get_unchecked(index).state,
+            MilestoneState::Disputed
+        );
+    }
 }
