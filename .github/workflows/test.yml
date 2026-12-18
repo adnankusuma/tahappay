@@ -890,6 +890,7 @@ jobs:
           guard_dir=$(mktemp -d "$PWD/.guard-check.XXXXXX")
           mkdir -p "$guard_dir/nested"
           cp scripts/demo.mjs "$guard_dir/nested/demo.mjs"
+          cp package-lock.json "$guard_dir/package-lock.json"
           cp -R node_modules "$guard_dir/node_modules"
           run_demo() {
             env -i PATH="$PATH" HOME="$HOME" \
@@ -950,6 +951,8 @@ jobs:
           expect_refusal "NODE_ENV" NODE_ENV=production
           expect_refusal "proxy with plaintext local RPC" \
             https_proxy=http://127.0.0.1:9 RPC_URL=http://127.0.0.1:8000
+          expect_refusal "npm proxy with plaintext local RPC" \
+            npm_config_proxy=http://127.0.0.1:9 RPC_URL=http://127.0.0.1:8000
           expect_allowed "proxy with the default https RPC" \
             https_proxy=http://127.0.0.1:9
           expect_allowed "NODE_TLS_REJECT_UNAUTHORIZED=1" NODE_TLS_REJECT_UNAUTHORIZED=1
@@ -962,6 +965,15 @@ jobs:
           # the client constructor throws before that.
           expect_allowed "plaintext local RPC without a proxy" \
             RPC_URL=http://127.0.0.1:8000
+          # A stale SDK install inside the repo, at a version the
+          # lockfile does not pin, is refused before it loads: the
+          # redirect and size-cap behaviour the demo relies on is
+          # a property of the locked version.
+          sed -i 's/"version": "17.5.0"/"version": "17.4.0"/' \
+            "$guard_dir/node_modules/@stellar/stellar-sdk/package.json"
+          grep -qF '"version": "17.4.0"' \
+            "$guard_dir/node_modules/@stellar/stellar-sdk/package.json"
+          expect_refusal "stale SDK version"
           # An SDK in a parent directory must not be loaded. The
           # copy below sits in a repo with no node_modules of its
           # own and a parent that has one, which plain module
@@ -1827,6 +1839,7 @@ jobs:
           test -s "$stub_dir/port"
           port=$(cat "$stub_dir/port")
           cp scripts/demo.mjs "$stub_dir/nested/demo.mjs"
+          cp package-lock.json "$stub_dir/package-lock.json"
           sed -i "s|https://friendbot.stellar.org/|http://127.0.0.1:$port/|; s|https://horizon-testnet.stellar.org|http://127.0.0.1:$port|g" \
             "$stub_dir/nested/demo.mjs"
           grep -qF "http://127.0.0.1:$port/" "$stub_dir/nested/demo.mjs"
