@@ -48,14 +48,15 @@ or any Stellar asset the two sides already use.
 cargo test
 ```
 
-Seventeen tests cover the happy path, the silent-payer claim at the exact
+Nineteen tests cover the happy path, the silent-payer claim at the exact
 second the window ends, disputes, split rounding (dust goes to the
 payer and the two payouts always add up to the milestone), reclaiming
 unsubmitted milestones, out-of-order submissions, double funding,
 double release, constructor validation including degenerate addresses, submission and funding at
 or after the deadline, a zero proof hash, a disputed split on a
-near-maximum amount, and every mutating call failing without the
-right signature.
+near-maximum amount, the same proof hash being rejected for a second
+milestone, stray tokens being swept without touching escrow, and
+every mutating call failing without the right signature.
 
 ## Run it on testnet
 
@@ -69,20 +70,20 @@ on a testnet explorer.
 
 ```bash
 stellar contract build
-npm install
+npm ci
 node scripts/demo.mjs
 ```
 
 A run from 18 December 2026, if you would rather inspect than deploy:
 
-- Contract: `CBC34P2N63FQE666YLTTAK66DRQ6TM7MOPFHU5KWVJTITMUZU4QUTRGV`
-- Deploy: `dbe030efc8e9b00f9413ad21431c41004209094db96ec2051d8f91b13d71b6f0`
-- Fund: `06a2f2f0ffb8c9d41d20df63a9fbf018b542d0b58905fb8ad77d0a88b4364e1e`
-- Submit milestone 1: `fcdbc493b34b6720e45a09fc373ead0082ab3c48cdfa7afa5995ae0de06aed58`
-- Approve milestone 1: `67698d89be05baacdb2242b5289c638618423ef30482c62ee38401917d2e5435`
-- Submit milestone 2: `3e188a1adfaa5fe50a2c7aa513a335ff80d5ae25d0f6f73f73f2befc15a62388`
-- Dispute milestone 2: `65c8f32977a18f2c78ce4bd2b9b03f90da2d3ec76632960718842a4114b38c19`
-- Resolve 60/40: `030df0ee7bd7007145464cf8c38ed2c67e2f87937de6866c120e725f58d0cdf9`
+- Contract: `CDLGH2G2CFIEVTANOUNSJ7PHKS7P7QNURPM25WZC5TQLQ3STGMTOGSYK`
+- Deploy: `59397c8f4fa15f114010a4bf9852f00468e9edfadef5c49b71e73454c93d3c51`
+- Fund: `648d9786dadcf1979b3bbec76aa73addab702233102c8e272abf81bae3697f26`
+- Submit milestone 1: `8544e70a7d9f14e503511ec489cec8d349b6c3998e48fcaf07e79b8da9609139`
+- Approve milestone 1: `cb58bc30e8a1f37216457c7cc29734ce1920167945878383dbebf004ba9fc0f5`
+- Submit milestone 2: `6a9482749b342b0f09ad62ccb91b93ea1aa49cd260219ffdef0d583bc3d72c0b`
+- Dispute milestone 2: `56d5dc865f8e7bb07d2422ff9905375fb99c86ecbb3472792eb15045c33d8448`
+- Resolve 60/40: `6172f4db346f914b6af4e7aa6bfc2951e013bf19f84120166d1894acf41b15c2`
 
 Milestone 1 ended Released, milestone 2 ended Resolved, and the
 contract balance went back to zero.
@@ -109,6 +110,7 @@ python3 -m http.server --directory web 8000
 | `dispute` | payer | Freezes a submitted milestone inside the window |
 | `resolve` | payer and freelancer | Settles a dispute with an agreed split in basis points |
 | `reclaim_unsubmitted` | payer | Takes back never-submitted milestones after the deadline |
+| `sweep_excess` | payer | Takes back tokens sent to the contract by mistake, above what open milestones owe |
 | `get_job` | anyone | Reads the whole job in one call |
 
 ## Honest limits
@@ -129,9 +131,15 @@ python3 -m http.server --directory web 8000
   trustline before payouts can land.
 - The review window has a one hour floor because silence pays.
   Pick a window you would be happy to be paid by default under.
-- Contract storage is extended on every change, but a dispute left
-  untouched for months can still archive and need a restore before
-  calls work again. The money is not lost, it is just asleep.
+- Contract storage is extended on every change, about a month at a
+  time, but a dispute left untouched longer than that can archive
+  and need a restore before calls work again. The money is not lost,
+  it is just asleep. Longer storage bumps would rent the contract
+  code for months up front and make deployment far more expensive.
+- A proof hash can only be used once per job, so the same delivery
+  cannot be sold as two milestones. Tokens sent to the contract by
+  mistake can be swept back by the payer, but only the amount above
+  what open milestones still owe.
 - One contract per job. Deployment is cheap on Stellar, and it keeps
   every job's money and history isolated from every other job.
 

@@ -304,12 +304,27 @@ fn constructor_rejects_nonsense() {
     let result = catch_unwind(AssertUnwindSafe(|| env.register(
         TahapPay,
         (
+            payer.clone(),
+            freelancer.clone(),
+            token.clone(),
+            Vec::from_array(&env, [100]),
+            3600u64,
+            999_999u64,
+        ),
+    )));
+    assert!(result.is_err());
+
+    // Deadline absurdly far out, the classic milliseconds-for-seconds
+    // typo that would lock the payer money for millennia.
+    let result = catch_unwind(AssertUnwindSafe(|| env.register(
+        TahapPay,
+        (
             payer,
             freelancer,
             token,
             Vec::from_array(&env, [100]),
             3600u64,
-            999_999u64,
+            1_000_000_000_000u64,
         ),
     )));
     assert!(result.is_err());
@@ -433,4 +448,44 @@ fn constructor_rejects_degenerate_addresses() {
     // A normal distinct setup still registers fine.
     let setup = setup(&[100], 3600, 86_400);
     assert_eq!(client(&setup).get_job().total, 100);
+}
+
+#[test]
+fn same_proof_cannot_be_sold_twice() {
+    let setup = setup(&[300, 700], 3600, 86_400);
+    let client = client(&setup);
+    client.fund();
+    client.submit_proof(&0, &hash(&setup.env, 31));
+    client.approve(&0);
+    assert_eq!(
+        client.try_submit_proof(&1, &hash(&setup.env, 31)),
+        Err(Ok(Error::DuplicateProof))
+    );
+    // A different delivery for milestone two still works.
+    client.submit_proof(&1, &hash(&setup.env, 32));
+}
+
+#[test]
+fn stray_tokens_can_be_swept_but_escrow_cannot() {
+    let setup = setup(&[300, 700], 3600, 86_400);
+    let client = client(&setup);
+    let mint = token::StellarAssetClient::new(&setup.env, &setup.token);
+
+    // Tokens that arrive before funding are not part of the job.
+    mint.mint(&setup.contract, &250);
+    let payer_before = balance(&setup, &setup.payer);
+    assert_eq!(client.sweep_excess(), 250);
+    assert_eq!(balance(&setup, &setup.payer), payer_before + 250);
+
+    client.fund();
+    // Nothing above the open milestones, so nothing to sweep.
+    assert_eq!(client.try_sweep_excess(), Err(Ok(Error::WrongState)));
+
+    mint.mint(&setup.contract, &100);
+    client.submit_proof(&0, &hash(&setup.env, 33));
+    assert_eq!(client.sweep_excess(), 100);
+    // Milestone money is untouched by the sweep.
+    assert_eq!(balance(&setup, &setup.contract), 1000);
+    client.approve(&0);
+    assert_eq!(balance(&setup, &setup.freelancer), 300);
 }

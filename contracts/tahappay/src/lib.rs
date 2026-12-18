@@ -25,6 +25,7 @@ use soroban_sdk::{
 const MAX_MILESTONES: u32 = 10;
 const MIN_REVIEW_WINDOW: u64 = 3600; // one hour floor, silence pays so shorter is unsafe
 const MAX_REVIEW_WINDOW: u64 = 30 * 24 * 60 * 60; // thirty days
+const MAX_JOB_DURATION: u64 = 5 * 365 * 24 * 60 * 60; // five years, guards unit typos
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -47,6 +48,7 @@ pub enum Error {
     DeadlinePassed = 15,
     ZeroProof = 16,
     DegenerateAddress = 17,
+    DuplicateProof = 18,
 }
 
 #[contracttype]
@@ -130,7 +132,8 @@ impl TahapPay {
         if !(MIN_REVIEW_WINDOW..=MAX_REVIEW_WINDOW).contains(&review_window) {
             return Err(Error::BadWindow);
         }
-        if deadline <= env.ledger().timestamp() {
+        let now = env.ledger().timestamp();
+        if deadline <= now || deadline > now.saturating_add(MAX_JOB_DURATION) {
             return Err(Error::BadDeadline);
         }
 
@@ -162,7 +165,7 @@ impl TahapPay {
         env.storage().instance().set(&DataKey::Job, &job);
         // Same TTL bump as every later save, so a job left unfunded
         // for a while does not archive sooner than the README says.
-        env.storage().instance().extend_ttl(500_000, 2_000_000);
+        env.storage().instance().extend_ttl(200_000, 500_000);
         env.events()
             .publish((symbol_short!("created"),), job.total);
         Ok(())
@@ -214,6 +217,14 @@ impl TahapPay {
             return Err(Error::ZeroProof);
         }
         job.freelancer.require_auth();
+        // The same delivery cannot be sold twice: a proof hash already
+        // anchored for another milestone of this job is rejected, so a
+        // silent payer never pays twice for one piece of work.
+        for other in job.milestones.iter() {
+            if other.proof_hash == proof_hash {
+                return Err(Error::DuplicateProof);
+            }
+        }
 
         let mut milestone = Self::milestone(&job, index)?;
         if milestone.state != MilestoneState::Pending {
@@ -375,6 +386,38 @@ impl TahapPay {
         Ok(refund)
     }
 
+    /// Tokens sent to this contract by mistake are not part of the job.
+    /// The payer can take back anything above what the open milestones
+    /// still owe, so an accidental transfer is not locked forever and
+    /// escrowed milestone money can never be touched by this call.
+    pub fn sweep_excess(env: Env) -> Result<i128, Error> {
+        let job = Self::load(&env);
+        job.payer.require_auth();
+        let mut owed: i128 = 0;
+        if job.funded {
+            for milestone in job.milestones.iter() {
+                if milestone.state == MilestoneState::Pending
+                    || milestone.state == MilestoneState::Submitted
+                    || milestone.state == MilestoneState::Disputed
+                {
+                    owed = owed.checked_add(milestone.amount).ok_or(Error::BadAmount)?;
+                }
+            }
+        }
+        let client = token::Client::new(&env, &job.token);
+        let excess = client
+            .balance(&env.current_contract_address())
+            .checked_sub(owed)
+            .ok_or(Error::BadAmount)?;
+        if excess <= 0 {
+            return Err(Error::WrongState);
+        }
+        Self::save(&env, &job);
+        Self::pay(&env, &job, &job.payer.clone(), excess);
+        env.events().publish((symbol_short!("swept"),), excess);
+        Ok(excess)
+    }
+
     /// Read the whole job in one call. The web page uses this to render
     /// the audit trail without an indexer.
     pub fn get_job(env: Env) -> Job {
@@ -390,11 +433,12 @@ impl TahapPay {
 
     fn save(env: &Env, job: &Job) {
         env.storage().instance().set(&DataKey::Job, job);
-        // Keep the instance alive while money is still inside. The TTL
-        // bump is generous because a job can sit in dispute for weeks.
+        // Keep the instance alive while money is still inside, about
+        // a month at a time. Longer bumps rent the contract code for
+        // months up front and make deployment needlessly expensive.
         env.storage()
             .instance()
-            .extend_ttl(500_000, 2_000_000);
+            .extend_ttl(200_000, 500_000);
     }
 
     fn milestone(job: &Job, index: u32) -> Result<Milestone, Error> {

@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'unsafe-inline'; connect-src https://soroban-testnet.stellar.org; base-uri 'none'; form-action 'none'">
 <title>TahapPay — milestone escrow on Stellar</title>
 <style>
@@ -104,7 +105,7 @@
   <div class="lookup">
     <label for="contract-id">Contract id (testnet)</label>
     <div class="row">
-      <input id="contract-id" placeholder="C..." value="CBC34P2N63FQE666YLTTAK66DRQ6TM7MOPFHU5KWVJTITMUZU4QUTRGV" autocomplete="off" spellcheck="false">
+      <input id="contract-id" placeholder="C..." value="CDLGH2G2CFIEVTANOUNSJ7PHKS7P7QNURPM25WZC5TQLQ3STGMTOGSYK" autocomplete="off" spellcheck="false">
       <button id="lookup-button" type="button">Read job</button>
     </div>
     <div id="result" aria-live="polite"></div>
@@ -171,6 +172,9 @@
   }
 
   function render(job) {
+    if (!job || !Array.isArray(job.milestones)) {
+      throw new Error("that contract did not return a job");
+    }
     result.replaceChildren();
     const summary = document.createElement("p");
     summary.append(
@@ -196,7 +200,9 @@
     head.append(headRow);
     const body = document.createElement("tbody");
     job.milestones.forEach((m, i) => {
-      const state = STATE_NAMES[m.state] ?? "Unknown";
+      const state = Number.isInteger(m.state) && STATE_NAMES[m.state]
+        ? STATE_NAMES[m.state]
+        : "Unknown";
       const row = document.createElement("tr");
       row.append(
         el("td", String(i + 1)),
@@ -217,7 +223,9 @@
     result.replaceChildren(el("p", text, "error"));
   }
 
+  let lookupSeq = 0;
   async function lookup() {
+    const seq = ++lookupSeq;
     const contractId = input.value.trim();
     if (!/^C[A-Z2-7]{55}$/.test(contractId)) {
       showError("That does not look like a contract id. It should start with C and be 56 characters.");
@@ -239,11 +247,13 @@
       if (rpc.Api.isSimulationError(sim)) {
         throw new Error(sim.error);
       }
+      if (seq !== lookupSeq) return;
       render(scValToNative(sim.result.retval));
     } catch (err) {
+      if (seq !== lookupSeq) return;
       showError("Could not read that job: " + String(err && err.message ? err.message : err));
     } finally {
-      button.disabled = false;
+      if (seq === lookupSeq) button.disabled = false;
     }
   }
 

@@ -10,7 +10,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-NETWORK="${NETWORK:-testnet}"
+# Testnet only, hardcoded. This script spends from local identities,
+# so it must never be pointed at mainnet by an environment variable.
+NETWORK="testnet"
 PAYER_IDENTITY="${PAYER_IDENTITY:-payer}"
 FREELANCER_IDENTITY="${FREELANCER_IDENTITY:-freelancer}"
 
@@ -76,12 +78,12 @@ invoke "$PAYER_IDENTITY" dispute --index 1
 echo "Both sides settle 60/40..."
 # resolve needs both signatures. The CLI signs with --source and adds
 # the second signer through the auth entries it builds from simulation;
-# for the demo both identities are local, so sign with the payer and
-# pass the freelancer key as an extra signer.
+# for the demo both identities are local. Pass the identity name, never
+# the secret key itself, so no secret lands in the process list.
 stellar contract invoke \
   --id "$CONTRACT" \
   --source "$PAYER_IDENTITY" \
-  --sign-with-key "$(stellar keys show "$FREELANCER_IDENTITY")" \
+  --sign-with-key "$FREELANCER_IDENTITY" \
   --network "$NETWORK" \
   -- resolve --index 1 --freelancer_bps 6000
 

@@ -91,9 +91,49 @@ function checkAuthEntry(entry, expected) {
   }
 }
 
+// The RPC prepares the transaction, but it does not get to change it.
+// Source, operation, and expiry must come back exactly as built, and
+// the fee is capped, so a hostile RPC cannot swap in a different
+// operation for the envelope signature or drain the account as fees.
+function checkPrepared(tx, prepared) {
+  if (prepared.source !== tx.source) {
+    throw new Error("refusing to sign: prepared source changed");
+  }
+  if (prepared.sequence !== tx.sequence) {
+    throw new Error("refusing to sign: prepared sequence changed");
+  }
+  if (prepared.networkPassphrase !== PASSPHRASE) {
+    throw new Error("refusing to sign: prepared network changed");
+  }
+  if (prepared.operations.length !== 1 || tx.operations.length !== 1) {
+    throw new Error("refusing to sign: operation count changed");
+  }
+  const before = tx.operations[0];
+  const after = prepared.operations[0];
+  if (after.type !== before.type || (after.source ?? null) !== (before.source ?? null)) {
+    throw new Error("refusing to sign: prepared operation changed");
+  }
+  if (
+    before.type === "invokeHostFunction" &&
+    after.func.toXdr("base64") !== before.func.toXdr("base64")
+  ) {
+    throw new Error("refusing to sign: prepared contract call changed");
+  }
+  const maxFee = 1_000_000_000n; // 100 XLM cap; wasm upload alone runs about 14 XLM
+  if (BigInt(prepared.fee) > maxFee) {
+    throw new Error(`refusing to sign: prepared fee ${prepared.fee} over cap`);
+  }
+  const beforeMax = tx.timeBounds?.maxTime ?? "0";
+  const afterMax = prepared.timeBounds?.maxTime ?? "0";
+  if (afterMax !== beforeMax) {
+    throw new Error("refusing to sign: prepared expiry changed");
+  }
+}
+
 async function send(tx, signers) {
   const expected = expectedCall(tx);
   const prepared = await server.prepareTransaction(tx);
+  checkPrepared(tx, prepared);
   // Sign any authorization entries that belong to our extra signers.
   // The source account's own invocation needs no separate entry.
   const latest = await server.getLatestLedger();
@@ -124,7 +164,10 @@ async function send(tx, signers) {
     throw new Error(`send failed: ${JSON.stringify(sent.errorResult)}`);
   }
   let result = await server.getTransaction(sent.hash);
-  while (result.status === "NOT_FOUND") {
+  for (let attempt = 0; result.status === "NOT_FOUND"; attempt++) {
+    if (attempt >= 60) {
+      throw new Error(`transaction ${sent.hash} not found after 60 seconds`);
+    }
     await new Promise((resolve) => setTimeout(resolve, 1000));
     result = await server.getTransaction(sent.hash);
   }

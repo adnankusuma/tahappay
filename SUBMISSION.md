@@ -31,28 +31,30 @@ with no server and no indexer.
 ## It runs
 
 Testnet contract:
-CBC34P2N63FQE666YLTTAK66DRQ6TM7MOPFHU5KWVJTITMUZU4QUTRGV
+CDLGH2G2CFIEVTANOUNSJ7PHKS7P7QNURPM25WZC5TQLQ3STGMTOGSYK
 
 That job funded 10 XLM across two milestones. The first was submitted
 and approved. The second was submitted, disputed, and settled 60/40
 with both signatures. All seven transaction hashes are in the README,
 and the contract balance ended at zero.
 
-To run it yourself: stellar contract build, npm install, then node
+To run it yourself: stellar contract build, npm ci, then node
 scripts/demo.mjs. The demo makes its own testnet accounts, so there is
 nothing to set up first. There is also a single static page in web/
 that reads any job straight from Soroban RPC.
 
 ## Testing
 
-Seventeen contract tests, all passing. They cover the happy path, the
+Nineteen contract tests, all passing. They cover the happy path, the
 silent-payer claim at the exact second the window ends, a dispute
 freezing both sides out, split rounding where the dust goes to the
 payer and the payouts always add up, reclaiming unsubmitted
 milestones, submitted work surviving the deadline, out-of-order
 submissions, double funding, double release, constructor
 validation including degenerate addresses, late submission, a zero
-proof hash, and calls failing without the right signature.
+proof hash, the same proof being rejected for a second milestone,
+stray tokens being swept without touching escrow, and calls failing
+without the right signature.
 
 ## What is not done
 
