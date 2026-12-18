@@ -12,7 +12,7 @@
     --paper: #f7f4ec;
     --accent: #0e7a4f;
     --accent-soft: #dcefe4;
-    --warn: #b3541e;
+    --warn: #96420f;
     --line: #d8d2c2;
   }
   * { box-sizing: border-box; }
@@ -105,7 +105,7 @@
   <div class="lookup">
     <label for="contract-id">Contract id (testnet)</label>
     <div class="row">
-      <input id="contract-id" placeholder="C..." value="CC4W7XCXIBVOVK6PMZIOWPLF2DSDT7HWPVSFGXDK4PNPIPMTTS4KYCPE" autocomplete="off" spellcheck="false">
+      <input id="contract-id" placeholder="C..." value="CBFSDG4VZGNKLYDJXAQJOKOMA5IMHXDRCJUYQ5WZ3GNUVWC3YIN72L7Y" autocomplete="off" spellcheck="false">
       <button id="lookup-button" type="button">Read job</button>
     </div>
     <div id="result" aria-live="polite"></div>
@@ -132,6 +132,7 @@
 </main>
 
 <noscript><p>Job lookup needs JavaScript and a connection to the Stellar testnet RPC.</p></noscript>
+<script src="boot.js"></script>
 <script src="vendor/stellar-sdk.min.js"></script>
 <script type="module" src="app.js"></script>
 </body>

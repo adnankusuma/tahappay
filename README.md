@@ -65,7 +65,7 @@ the shell demo. Dependency versions are locked in `Cargo.lock` and
 cargo test --locked
 ```
 
-Thirty tests cover the happy path, the silent-payer claim at the exact
+Thirty-one tests cover the happy path, the silent-payer claim at the exact
 second the window ends, disputes, delivering a later milestone while
 an earlier one is disputed, mutual cancel of pending milestones,
 split rounding (dust goes to the payer, the two payouts always add
@@ -77,12 +77,13 @@ that does not exist, submission and funding at or after the
 deadline, a zero proof hash, a disputed split on a near-maximum
 amount, the same proof hash being rejected for a second milestone,
 stray tokens being swept to an agreed recipient without touching
-escrow, cancel and sweep reverting when the signed amount no longer
+escrow, a fee-skimming stray token rescued under a signed minimum
+credit, cancel and sweep reverting when the signed amount no longer
 matches the state, dispute-all freezing every open window at once,
 funding after the agreed fund-by time, one of two signatures not
-enough for a both-sides call, a payout that a fee-skimming token tries to short-change
-reverting in full, and every mutating call failing without the
-right signature.
+enough for a both-sides call including both sweeps, a payout that a
+fee-skimming token tries to short-change reverting in full, and
+every mutating call failing without the right signature.
 
 ## Run it on testnet
 
@@ -112,16 +113,16 @@ bash scripts/demo.sh
 
 A run from 18 December 2026, if you would rather inspect than deploy:
 
-- Contract: `CC4W7XCXIBVOVK6PMZIOWPLF2DSDT7HWPVSFGXDK4PNPIPMTTS4KYCPE`
-- Deploy: `44bcd65e31060714bf4ee49a0aac5654081afe0aad3c2100b8cb19981824220d`
-- Fund: `7ede4a70dba01ab5c5bcaf211fef668bc455320127095326b181916181ec1c00`
-- Submit milestone 1: `55f0999cf0483850e1d7724e0671ce8c742a8a5fcc48a35775e33ed5d6f2eb21`
-- Approve milestone 1: `6db11f0e0c6c6a1ac1890db613e2b2a72ae032f128b5c1114ae61a8319881ea3`
-- Submit milestone 2: `ada9bc723c1755727f54d88d31426158b7be440b8eb9bb55e07e1324985df3c9`
-- Dispute milestone 2: `76b606f6f45c49bf46de7f5577969aa65a86c8112caf0be885b3fa65916eeae7`
-- Resolve 60/40: `ba0f1fcf7e24acaef66dc5cb07a5bf6eae121e577a0a0d1434a5345f8440702e`
+- Contract: `CBFSDG4VZGNKLYDJXAQJOKOMA5IMHXDRCJUYQ5WZ3GNUVWC3YIN72L7Y`
+- Deploy: `b0a604ea97d95d43e46fe2cf3b8d53275a8c4f3b183bd824ad2e97528f8f6e6d`
+- Fund: `9247affb4a522cbe83534cf452ae2205b12601c3814c96708ae1ef5dcab780f6`
+- Submit milestone 1: `d4d431035067ce86413c72a646f8039b1a2fdeb0465c9cb04fd4130e3a23860d`
+- Approve milestone 1: `1683c63f379175ce22ec31bd9b5336cc22811eef51e09f0a3d87cfd0f961b279`
+- Submit milestone 2: `6613755fba52204772943f5a5a7c9bced6ff12199bce6bd5f460a15bf2e2ab7c`
+- Dispute milestone 2: `8179a6cbdfa32ad3966eeabea57f378864b538f411ba7212cc8091cd34a5a344`
+- Resolve 60/40: `b3c522dfb59fe3173e9670ca72aaff47daebf8c69b3755f8235e087b4c0cd3c4`
 
-Contract wasm hash: `a79b31501a455421c5bc99a0aca4924da6546a094f7c26612434f43ed0f6d8d6`. The web page refuses to
+Contract wasm hash: `8a8c6a0cdeb282864747287fd3345eabfacae6193f93791a20ad74aec65a3f66`. The web page refuses to
 render a job whose contract code does not match this hash.
 
 Milestone 1 ended Released, milestone 2 ended Resolved, and the
@@ -133,7 +134,14 @@ contract balance went back to zero.
 `web/vendor/`, so it loads nothing from a CDN. Paste a contract id
 and it checks the contract code against the published wasm hash,
 reads the job and the token balance from Soroban RPC, and renders
-the milestone states and full proof hashes. No build step:
+the milestone states and full proof hashes. The bundled file is
+`dist/stellar-sdk.min.js` from `@stellar/stellar-sdk` 17.5.0, the
+version locked in `package-lock.json`, copied byte for byte. Its
+SHA-256 is
+`22e181ee26d454b446b6ce1906842d007d59a3747d9e6a87109c45749eb367d7`,
+and CI compares it against the installed package on every run. The
+SDK is Apache-2.0 licensed; the licence text sits next to the
+bundle in `web/vendor/LICENSE-stellar-sdk`. No build step:
 
 ```bash
 python3 -m http.server --directory web 8000
@@ -154,7 +162,7 @@ python3 -m http.server --directory web 8000
 | `reclaim_unsubmitted` | payer | Takes back never-submitted milestones after the deadline |
 | `cancel_pending` | payer and freelancer | Refunds never-submitted milestones early, by mutual agreement on the exact amount |
 | `sweep_excess` | payer and freelancer | Sends an agreed exact amount above what open milestones owe to an agreed recipient |
-| `sweep_token` | payer and freelancer | Rescues a different asset sent to the contract by mistake |
+| `sweep_token` | payer and freelancer | Rescues a different asset sent to the contract by mistake, with a signed minimum the recipient must receive |
 | `get_job` | anyone | Reads the whole job in one call |
 
 ## Honest limits
@@ -202,7 +210,11 @@ python3 -m http.server --directory web 8000
   same hash appearing in a different job; that is a reputation
   problem, not a contract one. Tokens sent to the contract by
   mistake can be swept to a recipient both sides sign for, but only
-  the amount above what open milestones still owe.
+  the amount above what open milestones still owe. A different
+  asset sent by mistake can be swept the same way. Both sides sign
+  the exact amount and the least the recipient must receive, so a
+  stray token that skims a transfer fee can still be rescued under
+  a lower signed floor while the debit stays exact.
 - One contract per job. Deployment is cheap on Stellar, and it keeps
   every job's money and history isolated from every other job.
 

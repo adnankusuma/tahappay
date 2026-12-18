@@ -11,9 +11,58 @@ jobs:
   cargo-test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      # Actions are pinned by full commit SHA. The version each SHA
+      # came from is noted next to it.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.1
+          targets: wasm32v1-none
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22.12.0
       - run: cargo test --locked
+      - run: npm ci
+      # The vendored browser bundle must be the exact dist file of
+      # the locked SDK version, not a copy that drifted.
+      - name: Vendored SDK matches the locked package
+        run: cmp web/vendor/stellar-sdk.min.js node_modules/@stellar/stellar-sdk/dist/stellar-sdk.min.js
       - run: node --check scripts/demo.mjs
       - run: node --check web/app.js
+      - run: node --check web/boot.js
       - run: bash -n scripts/demo.sh
+      # Every copy of the pinned wasm hash must agree. The README
+      # copy is the one the build below is compared against.
+      - name: Pinned wasm hash copies agree
+        run: |
+          readme=$(sed -n 's/^Contract wasm hash: `\([0-9a-f]\{64\}\)`.*/\1/p' README.md)
+          app=$(sed -n 's/.*EXPECTED_WASM_HASH = "\([0-9a-f]\{64\}\)".*/\1/p' web/app.js)
+          demo_mjs=$(sed -n 's/.*PINNED_WASM_HASH = "\([0-9a-f]\{64\}\)".*/\1/p' scripts/demo.mjs)
+          demo_sh=$(sed -n 's/^EXPECTED_WASM_HASH="\([0-9a-f]\{64\}\)".*/\1/p' scripts/demo.sh)
+          echo "README:     $readme"
+          echo "web/app.js: $app"
+          echo "demo.mjs:   $demo_mjs"
+          echo "demo.sh:    $demo_sh"
+          test -n "$readme"
+          test "$readme" = "$app"
+          test "$readme" = "$demo_mjs"
+          test "$readme" = "$demo_sh"
+      # Build the contract with the recorded Stellar CLI release,
+      # fetched as a tarball whose hash is pinned here, and check
+      # the artifact against the published wasm hash. This is what
+      # keeps the pin honest: the code in the repo must produce
+      # exactly the contract the README and the web page describe.
+      - name: Install Stellar CLI 30.1.0
+        run: |
+          curl -sSfL -o /tmp/stellar-cli.tar.gz https://github.com/stellar/stellar-cli/releases/download/v30.1.0/stellar-cli-30.1.0-x86_64-unknown-linux-gnu.tar.gz
+          echo "3b63e324c205273d06bced9a629b8b797b39bd160c75badfc261cebf0fcba67b  /tmp/stellar-cli.tar.gz" | sha256sum -c -
+          tar xzf /tmp/stellar-cli.tar.gz -C /tmp
+          /tmp/stellar --version
+      - name: Built wasm matches the published hash
+        run: |
+          /tmp/stellar contract build --locked
+          built=$(sha256sum target/wasm32v1-none/release/tahappay.wasm | cut -d' ' -f1)
+          pinned=$(sed -n 's/^Contract wasm hash: `\([0-9a-f]\{64\}\)`.*/\1/p' README.md)
+          echo "built:  $built"
+          echo "pinned: $pinned"
+          test "$built" = "$pinned"

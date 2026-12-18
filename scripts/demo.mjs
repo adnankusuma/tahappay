@@ -216,7 +216,15 @@ async function send(tx, signers) {
     });
     if (!res.ok) throw new Error("Horizon latest ledger check failed");
     const horizonLatest = (await res.json())._embedded.records[0];
-    if (Math.abs(horizonLatest.sequence - latest.sequence) > 5) {
+    // Both sequences must be safe integers before they are compared.
+    // A missing or non-numeric sequence would make the difference
+    // NaN, and NaN compares false against everything, so the check
+    // would pass on exactly the garbage it exists to catch.
+    if (
+      !Number.isSafeInteger(horizonLatest?.sequence) ||
+      !Number.isSafeInteger(latest.sequence) ||
+      Math.abs(horizonLatest.sequence - latest.sequence) > 5
+    ) {
       throw new Error("refusing to sign: RPC and Horizon disagree on the latest ledger");
     }
   }
@@ -385,11 +393,14 @@ if (wasm.length < 1000 || wasm.subarray(0, 4).toString("latin1") !== "\0asm") {
 }
 const wasmHashHex = Buffer.from(hash(wasm)).toString("hex");
 console.log("WASM hash: ", wasmHashHex);
-const PINNED_WASM_HASH = "a79b31501a455421c5bc99a0aca4924da6546a094f7c26612434f43ed0f6d8d6";
-const expectedWasmHash = process.env.EXPECTED_WASM_HASH ?? PINNED_WASM_HASH;
-if (expectedWasmHash !== wasmHashHex) {
+// The pin is a constant in this file, matching the README and the
+// web page. There is no environment override: a variable that can
+// replace the expected hash would let a stale or swapped artifact
+// deploy under a check that looks like it passed.
+const PINNED_WASM_HASH = "8a8c6a0cdeb282864747287fd3345eabfacae6193f93791a20ad74aec65a3f66";
+if (PINNED_WASM_HASH !== wasmHashHex) {
   throw new Error(
-    `wasm hash ${wasmHashHex} != expected ${expectedWasmHash}; rebuild with stellar contract build --locked`,
+    `wasm hash ${wasmHashHex} != pinned ${PINNED_WASM_HASH}; rebuild with stellar contract build --locked`,
   );
 }
 

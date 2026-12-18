@@ -563,19 +563,30 @@ impl TahapPay {
     /// other way out. Both sides sign the exact token, recipient,
     /// and amount. The job token itself is refused here; it goes
     /// through sweep_excess so escrow backing is never touched.
+    /// `min_credit` is the least the recipient must actually receive.
+    /// It equals `expected_amount` for a normal token. A stray token
+    /// that skims a transfer fee can still be rescued by signing a
+    /// lower floor, while the debit from this contract must always
+    /// be the exact signed amount, so a sweep can never take more
+    /// than both sides agreed to move.
     pub fn sweep_token(
         env: Env,
         token: Address,
         to: Address,
         expected_amount: i128,
+        min_credit: i128,
     ) -> Result<i128, Error> {
         let job = Self::load(&env);
         if token == job.token
             || token == env.current_contract_address()
             || to == env.current_contract_address()
             || to == token
+            || to == job.token
         {
             return Err(Error::DegenerateAddress);
+        }
+        if min_credit <= 0 || min_credit > expected_amount {
+            return Err(Error::BadAmount);
         }
         match token.executable() {
             Some(Executable::Wasm(_)) | Some(Executable::StellarAsset) => {}
@@ -589,9 +600,9 @@ impl TahapPay {
             return Err(Error::BadAmount);
         }
         Self::save(&env, &job);
-        Self::pay_token(&env, &token, &to, balance)?;
+        Self::pay_token_min(&env, &token, &to, balance, min_credit)?;
         env.events()
-            .publish((symbol_short!("swept"),), (balance, to, token));
+            .publish((symbol_short!("swept"),), (balance, to, token, min_credit));
         Ok(balance)
     }
 
@@ -628,6 +639,19 @@ impl TahapPay {
     }
 
     fn pay_token(env: &Env, token: &Address, to: &Address, amount: i128) -> Result<(), Error> {
+        Self::pay_token_min(env, token, to, amount, amount)
+    }
+
+    // The debit must always be exact. The credit must reach
+    // `min_credit`, which is the full amount everywhere except a
+    // stray-token sweep both sides signed with a lower floor.
+    fn pay_token_min(
+        env: &Env,
+        token: &Address,
+        to: &Address,
+        amount: i128,
+        min_credit: i128,
+    ) -> Result<(), Error> {
         let client = token::Client::new(env, token);
         let contract = env.current_contract_address();
         let contract_before = client.balance(&contract);
@@ -649,7 +673,7 @@ impl TahapPay {
             .balance(to)
             .checked_sub(recipient_before)
             .ok_or(Error::BadAmount)?;
-        if debited != amount || credited != amount {
+        if debited != amount || credited < min_credit || credited > amount {
             return Err(Error::BadAmount);
         }
         Ok(())

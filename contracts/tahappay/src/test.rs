@@ -406,6 +406,14 @@ fn calls_without_the_right_signature_fail() {
     let client = client(&setup);
     client.fund();
     client.submit_proof(&0, &hash(&setup.env, 24));
+    // A stray token to try sweeping without signatures below. Minted
+    // now, while authorization is still mocked.
+    let other_admin = Address::generate(&setup.env);
+    let other = setup
+        .env
+        .register_stellar_asset_contract_v2(other_admin)
+        .address();
+    token::StellarAssetClient::new(&setup.env, &other).mint(&setup.contract, &10);
     // Drop every mocked authorization. Each mutating call must now
     // fail instead of moving money or state.
     setup.env.mock_auths(&[]);
@@ -416,6 +424,8 @@ fn calls_without_the_right_signature_fail() {
     assert!(client.try_reclaim_unsubmitted().is_err());
     assert!(client.try_submit_proof(&0, &hash(&setup.env, 25)).is_err());
     assert!(client.try_sweep_excess(&setup.payer.clone(), &1).is_err());
+    assert!(client.try_sweep_token(&other.clone(), &setup.payer.clone(), &10, &10).is_err());
+    assert!(client.try_dispute_all().is_err());
     assert!(client.try_cancel_pending(&700).is_err());
     assert_eq!(balance(&setup, &setup.contract), 500);
 
@@ -861,6 +871,62 @@ fn one_of_two_signatures_is_not_enough() {
     }]);
     assert!(client.try_cancel_pending(&700).is_err());
     assert_eq!(balance(&setup, &setup.contract), 1000);
+
+    // The sweeps are both-signed too. Give the contract an excess
+    // and a stray token, then try each sweep with only one of the
+    // two signatures, each way round.
+    setup.env.mock_all_auths();
+    let mint = token::StellarAssetClient::new(&setup.env, &setup.token);
+    mint.mint(&setup.contract, &40);
+    let other_admin = Address::generate(&setup.env);
+    let other = setup
+        .env
+        .register_stellar_asset_contract_v2(other_admin)
+        .address();
+    token::StellarAssetClient::new(&setup.env, &other).mint(&setup.contract, &25);
+
+    for signer in [&setup.payer, &setup.freelancer] {
+        setup.env.mock_auths(&[MockAuth {
+            address: signer,
+            invoke: &MockAuthInvoke {
+                contract: &setup.contract,
+                fn_name: "sweep_excess",
+                args: Vec::from_array(
+                    &setup.env,
+                    [
+                        setup.payer.clone().into_val(&setup.env),
+                        40i128.into_val(&setup.env),
+                    ],
+                ),
+                sub_invokes: &[],
+            },
+        }]);
+        assert!(client.try_sweep_excess(&setup.payer.clone(), &40).is_err());
+
+        setup.env.mock_auths(&[MockAuth {
+            address: signer,
+            invoke: &MockAuthInvoke {
+                contract: &setup.contract,
+                fn_name: "sweep_token",
+                args: Vec::from_array(
+                    &setup.env,
+                    [
+                        other.clone().into_val(&setup.env),
+                        setup.freelancer.clone().into_val(&setup.env),
+                        25i128.into_val(&setup.env),
+                        25i128.into_val(&setup.env),
+                    ],
+                ),
+                sub_invokes: &[],
+            },
+        }]);
+        assert!(client
+            .try_sweep_token(&other.clone(), &setup.freelancer.clone(), &25, &25)
+            .is_err());
+    }
+    // Nothing moved under a single signature.
+    assert_eq!(balance(&setup, &setup.contract), 1040);
+    assert_eq!(token::Client::new(&setup.env, &other).balance(&setup.contract), 25);
 }
 
 
@@ -877,18 +943,65 @@ fn stray_other_token_can_be_swept_by_both_sides() {
     token::StellarAssetClient::new(&setup.env, &other).mint(&setup.contract, &77);
     // The job token cannot go through this path.
     assert_eq!(
-        client.try_sweep_token(&setup.token.clone(), &setup.payer.clone(), &500),
+        client.try_sweep_token(&setup.token.clone(), &setup.payer.clone(), &500, &500),
+        Err(Ok(Error::DegenerateAddress))
+    );
+    // Neither can the job token be the recipient: the stray balance
+    // would land on the escrow token contract and stay locked.
+    assert_eq!(
+        client.try_sweep_token(&other.clone(), &setup.token.clone(), &77, &77),
         Err(Ok(Error::DegenerateAddress))
     );
     // A stale amount reverts; the exact signed amount sweeps.
     assert_eq!(
-        client.try_sweep_token(&other.clone(), &setup.freelancer.clone(), &76),
+        client.try_sweep_token(&other.clone(), &setup.freelancer.clone(), &76, &76),
         Err(Ok(Error::BadAmount))
     );
     assert_eq!(
-        client.sweep_token(&other.clone(), &setup.freelancer.clone(), &77),
+        client.sweep_token(&other.clone(), &setup.freelancer.clone(), &77, &77),
         77
     );
     assert_eq!(token::Client::new(&setup.env, &other).balance(&setup.freelancer), 77);
+    assert_eq!(balance(&setup, &setup.contract), 500);
+}
+
+#[test]
+fn fee_token_stray_rescue_needs_a_signed_credit_floor() {
+    let setup = setup(&[500], 3600, 86_400);
+    let client = client(&setup);
+    client.fund();
+    // A stray token that skims one unit on every transfer, sitting
+    // in the contract by mistake.
+    let stray = setup.env.register(FeeToken, (setup.contract.clone(), 100i128));
+    let fee = FeeTokenClient::new(&setup.env, &stray);
+    fee.set_mode(&1);
+
+    // The credit floor must be positive and no more than the amount.
+    assert_eq!(
+        client.try_sweep_token(&stray.clone(), &setup.freelancer.clone(), &100, &0),
+        Err(Ok(Error::BadAmount))
+    );
+    assert_eq!(
+        client.try_sweep_token(&stray.clone(), &setup.freelancer.clone(), &100, &101),
+        Err(Ok(Error::BadAmount))
+    );
+    // Demanding the exact credit from a fee token reverts, and the
+    // stray balance stays where it was.
+    assert_eq!(
+        client.try_sweep_token(&stray.clone(), &setup.freelancer.clone(), &100, &100),
+        Err(Ok(Error::BadAmount))
+    );
+    assert_eq!(fee.balance(&setup.contract), 100);
+    assert_eq!(fee.balance(&setup.freelancer), 0);
+
+    // Both sides sign a floor the fee token can meet: the debit is
+    // still the exact 100, the freelancer receives 99, and the job
+    // escrow is untouched.
+    assert_eq!(
+        client.sweep_token(&stray.clone(), &setup.freelancer.clone(), &100, &99),
+        100
+    );
+    assert_eq!(fee.balance(&setup.contract), 0);
+    assert_eq!(fee.balance(&setup.freelancer), 99);
     assert_eq!(balance(&setup, &setup.contract), 500);
 }

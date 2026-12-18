@@ -11,6 +11,7 @@
     scValToNative,
   } = window.StellarSdk ?? {};
   if (!rpc) {
+    clearTimeout(window.__tahapPayLoadTimer);
     document.getElementById("result").textContent =
       "Could not load the bundled Stellar SDK, so job lookup is unavailable.";
     throw new Error("bundled Stellar SDK missing");
@@ -20,7 +21,7 @@
   // The wasm hash of the TahapPay contract this page knows how to
   // read, as published in the README. A look-alike contract that
   // returns a perfect job shape but runs different code is refused.
-  const EXPECTED_WASM_HASH = "a79b31501a455421c5bc99a0aca4924da6546a094f7c26612434f43ed0f6d8d6";
+  const EXPECTED_WASM_HASH = "8a8c6a0cdeb282864747287fd3345eabfacae6193f93791a20ad74aec65a3f66";
   // A well-known unfunded account works as the simulation source; the
   // call is read-only and never submitted.
   const SIM_SOURCE = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
@@ -36,6 +37,14 @@
   // value is rendered. Anything off is an error, not a job.
   const ADDRESS_RE = /^[GC][A-Z2-7]{55}$/;
   const CONTRACT_RE = /^C[A-Z2-7]{55}$/;
+  // The all-zero account and contract addresses. The payer signed
+  // the job terms at deployment and the token had to be a deployed
+  // contract, so neither can be the zero address in a real job.
+  const ZERO_ACCOUNT = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+  const ZERO_CONTRACT = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
+  // Milestone amounts are i128 values on chain, so nothing a real
+  // job returns can pass this bound.
+  const I128_MAX = (1n << 127n) - 1n;
 
   function asAmount(value) {
     if (typeof value === "bigint") return value;
@@ -65,6 +74,8 @@
     if (!ADDRESS_RE.test(String(job.payer))) return null;
     if (!ADDRESS_RE.test(String(job.freelancer))) return null;
     if (String(job.payer) === String(job.freelancer)) return null;
+    if (String(job.payer) === ZERO_ACCOUNT || String(job.payer) === ZERO_CONTRACT) return null;
+    if (String(job.token) === ZERO_CONTRACT) return null;
     if (!CONTRACT_RE.test(String(job.token))) return null;
     if (!StrKey.isValidEd25519PublicKey(String(job.payer)) &&
         !StrKey.isValidContract(String(job.payer))) return null;
@@ -91,10 +102,11 @@
     const seenProofs = new Set();
     let earlierPending = false;
     let seenRefunded = false;
+    let lastSubmittedAt = 0;
     for (const m of job.milestones) {
       if (!m || typeof m !== "object") return null;
       const amount = asAmount(m.amount);
-      if (amount === null || amount <= 0n) return null;
+      if (amount === null || amount <= 0n || amount > I128_MAX) return null;
       if (!Number.isInteger(m.state) || !STATE_NAMES[m.state]) return null;
       const proof = proofHex(m.proof_hash);
       if (proof === null) return null;
@@ -107,17 +119,26 @@
       } else {
         if (proof === "\u2014" || submittedAt === 0) return null;
         if (submittedAt >= deadline || submittedAt > nowSeconds + 300) return null;
+        // Milestones are delivered in order, so submission times
+        // never go backwards along the list.
+        if (submittedAt < lastSubmittedAt) return null;
+        lastSubmittedAt = submittedAt;
         if (seenProofs.has(proof)) return null;
         seenProofs.add(proof);
       }
       if (!job.funded && stateName !== "Pending") return null;
-      if (earlierPending && stateName !== "Pending" && stateName !== "Refunded") return null;
+      // Nothing after a pending milestone can have moved: delivery
+      // is in order, and cancel and reclaim refund every pending
+      // milestone in the same call, so a refunded milestone after
+      // a pending one cannot occur either.
+      if (earlierPending && stateName !== "Pending") return null;
       if (seenRefunded && stateName !== "Refunded") return null;
       if (stateName === "Pending") earlierPending = true;
       if (stateName === "Refunded") seenRefunded = true;
       total += amount;
       milestones.push({ amount, state: STATE_NAMES[m.state], proof, submittedAt });
     }
+    if (total > I128_MAX) return null;
     if (asAmount(job.total) !== total) return null;
     return {
       payer: String(job.payer),
@@ -149,7 +170,7 @@
   function render(rawJob, contractId, tokenBalance, tokenKind, ledger) {
     const job = validateJob(rawJob, contractId);
     if (!job) {
-      throw new Error("that contract did not return a valid TahapPay job");
+      throw refused("Refused: that contract did not return a valid TahapPay job.");
     }
     result.replaceChildren();
     const summary = document.createElement("p");
@@ -207,16 +228,60 @@
     result.replaceChildren(el("p", text, "error"));
   }
 
+  // Errors the reader should see exactly as written. Anything
+  // without a userMessage falls back to the generic advice in the
+  // catch block, which is only right for failures this page cannot
+  // classify, such as the RPC being unreachable.
+  function refused(message) {
+    const err = new Error(message);
+    err.userMessage = message;
+    return err;
+  }
+
+  function ledgerMoved() {
+    return refused(
+      "The ledger moved during that lookup, so the readings may not " +
+      "agree with each other. Try again.",
+    );
+  }
+
+  // Every reading in one lookup must come from about the same
+  // ledger as the job itself. A job read at one ledger and a
+  // balance read several ledgers later can pair a funded job with
+  // a balance from before the funding, or the reverse. Missing or
+  // non-integer ledger numbers fail the same way: a comparison
+  // against NaN would pass on exactly the garbage this catches.
+  function checkLedger(ledger, reference) {
+    if (!Number.isSafeInteger(ledger) || !Number.isSafeInteger(reference) ||
+        Math.abs(ledger - reference) > 2) {
+      throw ledgerMoved();
+    }
+  }
+
+  // The instance entry the RPC returns must be the entry that was
+  // asked for, key for key, before its executable is trusted. A
+  // reply carrying some other contract entry proves nothing about
+  // the contract being looked up.
+  function instanceExecutable(entries, requestedKey) {
+    const entry = entries?.entries?.length === 1 ? entries.entries[0] : null;
+    if (!entry || entry.key?.toXdr?.("base64") !== requestedKey.toXdr("base64")) {
+      return null;
+    }
+    return entry.val?.contractData?.val?.instance?.executable ?? null;
+  }
+
   let lookupSeq = 0;
   async function lookup() {
     const seq = ++lookupSeq;
     const contractId = input.value.trim();
     if (!/^C[A-Z2-7]{55}$/.test(contractId)) {
       showError("That does not look like a contract id. It should start with C and be 56 characters.");
+      input.focus();
       return;
     }
     if (!StrKey.isValidContract(contractId)) {
       showError("That contract id fails its checksum. Check for a typo.");
+      input.focus();
       return;
     }
     button.disabled = true;
@@ -232,17 +297,17 @@
         }),
       );
       const entries = await server.getLedgerEntries(instanceKey);
-      const executable = entries.entries[0]?.val?.contractData?.val?.instance?.executable;
-      const wasmHash = executable?.wasmHash?.value
+      const executable = instanceExecutable(entries, instanceKey);
+      const wasmHash = executable?.type === "contractExecutableWasm" &&
+          executable.wasmHash?.value?.length === 32
         ? [...executable.wasmHash.value]
             .map((b) => b.toString(16).padStart(2, "0"))
             .join("")
         : null;
       if (wasmHash !== EXPECTED_WASM_HASH) {
-        const mismatch = new Error("code mismatch");
-        mismatch.userMessage =
-          "Refused: that contract runs different code than the published TahapPay contract.";
-        throw mismatch;
+        throw refused(
+          "Refused: that contract runs different code than the published TahapPay contract.",
+        );
       }
       const instanceLedger = entries.latestLedger;
       const contract = new Contract(contractId);
@@ -258,14 +323,12 @@
         throw new Error(sim.error);
       }
       if (seq !== lookupSeq) return;
-      if (instanceLedger && sim.latestLedger &&
-          Math.abs(sim.latestLedger - instanceLedger) > 2) {
-        throw new Error("ledger moved during lookup; try again");
-      }
+      checkLedger(instanceLedger, sim.latestLedger);
       const rawJob = scValToNative(sim.result.retval);
       const checked = validateJob(rawJob, contractId);
-      if (!checked) throw new Error("that contract did not return a valid TahapPay job");
-      if (checked.token === contractId) throw new Error("token is the job contract itself");
+      if (!checked) {
+        throw refused("Refused: that contract did not return a valid TahapPay job.");
+      }
       const balanceTx = new TransactionBuilder(new Account(SIM_SOURCE, "0"), {
         fee: BASE_FEE,
         networkPassphrase: Networks.TESTNET,
@@ -279,21 +342,26 @@
         .setTimeout(30)
         .build();
       const balanceSim = await server.simulateTransaction(balanceTx);
+      if (seq !== lookupSeq) return;
+      checkLedger(balanceSim.latestLedger, sim.latestLedger);
       if (rpc.Api.isSimulationError(balanceSim)) {
-        throw new Error("could not read the token balance");
+        throw refused(
+          "Refused: the token balance could not be read, so the escrow cannot be checked.",
+        );
       }
       const tokenBalance = asAmount(scValToNative(balanceSim.result.retval));
-      if (tokenBalance === null || tokenBalance < 0n) {
-        throw new Error("token balance unreadable");
+      if (tokenBalance === null || tokenBalance < 0n || tokenBalance > I128_MAX) {
+        throw refused(
+          "Refused: the token balance could not be read, so the escrow cannot be checked.",
+        );
       }
       const owed = checked.milestones
         .filter((m) => ["Pending", "Submitted", "Disputed"].includes(m.state))
         .reduce((sum, m) => sum + m.amount, 0n);
       if (checked.funded && tokenBalance < owed) {
-        const short = new Error("balance short");
-        short.userMessage =
-          "Refused: the token balance is below what the open milestones owe.";
-        throw short;
+        throw refused(
+          "Refused: the token balance is below what the open milestones owe.",
+        );
       }
       const tokenKey = xdr.LedgerKey.contractData(
         new xdr.LedgerKeyContractData({
@@ -303,11 +371,25 @@
         }),
       );
       const tokenEntries = await server.getLedgerEntries(tokenKey);
-      const tokenExe = tokenEntries.entries[0]?.val?.contractData?.val?.instance?.executable;
-      const tokenKind = tokenExe?.type === "contractExecutableStellarAsset"
-        ? "a Stellar Asset Contract"
-        : "a custom wasm token, which can report any balance it likes";
       if (seq !== lookupSeq) return;
+      checkLedger(tokenEntries.latestLedger, sim.latestLedger);
+      const tokenExe = instanceExecutable(tokenEntries, tokenKey);
+      // Three cases, named as they are. Anything else, a missing
+      // instance entry or an executable kind this page does not
+      // know, is refused rather than labelled as a custom token by
+      // default.
+      let tokenKind;
+      if (tokenExe?.type === "contractExecutableStellarAsset") {
+        tokenKind = "a Stellar Asset Contract";
+      } else if (tokenExe?.type === "contractExecutableWasm" &&
+          tokenExe.wasmHash?.value?.length === 32) {
+        tokenKind = "a custom wasm token, which can report any balance it likes";
+      } else {
+        throw refused(
+          "Refused: the token contract could not be identified, so its " +
+          "balance cannot be trusted. Try again.",
+        );
+      }
       render(rawJob, contractId, tokenBalance, tokenKind, sim.latestLedger);
     } catch (err) {
       if (seq !== lookupSeq) return;
@@ -318,6 +400,7 @@
       if (seq === lookupSeq) {
         button.disabled = false;
         input.disabled = false;
+        input.focus();
       }
     }
   }
@@ -327,11 +410,9 @@
     if (event.key === "Enter") lookup();
   });
 
-  window.__tahapPayReady = true;
+  // The page is ready: stop the boot timer that would otherwise
+  // report that the scripts never finished loading.
   clearTimeout(window.__tahapPayLoadTimer);
-  if (result.textContent.includes("Could not load the Stellar SDK")) {
-    result.replaceChildren();
-  }
 
   // Allow links like index.html?contract=C... from the demo output.
   const fromUrl = new URLSearchParams(location.search).get("contract");

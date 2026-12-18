@@ -16,11 +16,25 @@ cd "$(dirname "$0")/.."
 # or passphrase in the environment or a .env file would otherwise win
 # over the testnet network config. Clear them and pass the RPC and
 # passphrase explicitly on every network call below.
-for var in $(env | sed -n 's/^\(STELLAR_[A-Za-z0-9_]*\)=.*/\1/p'); do
+#
+# Capture the variable list in an assignment first. In a for loop
+# over a command substitution, a failing env or sed would silently
+# produce an empty list and the script would carry on with the
+# planted variables still set.
+STELLAR_VARS=$(env | sed -n 's/^\(STELLAR_[A-Za-z0-9_]*\)=.*/\1/p')
+for var in $STELLAR_VARS; do
   unset "$var"
 done
-if [ -d .stellar ]; then
-  echo "a .stellar directory in the repo root could redirect identities; refusing" >&2
+# The CLI reads identity and network config from XDG_CONFIG_HOME
+# when it is set, so a planted value could point the demo at a
+# different set of identities than the ones in the home directory.
+unset XDG_CONFIG_HOME
+if [ -e .env ] || [ -L .env ]; then
+  echo "a .env file in the repo root could redirect the CLI; refusing" >&2
+  exit 1
+fi
+if [ -e .stellar ] || [ -L .stellar ]; then
+  echo "a .stellar entry in the repo root could redirect identities; refusing" >&2
   exit 1
 fi
 NETWORK="testnet"
@@ -31,12 +45,41 @@ PASSPHRASE="Test SDF Network ; September 2015"
 # a raw secret key that would land in the process list.
 PAYER_IDENTITY="payer"
 FREELANCER_IDENTITY="freelancer"
+# The wasm hash published in the README. The built artifact must
+# match it exactly before anything is deployed, so this script can
+# never put different code on testnet than the page and the README
+# describe.
+EXPECTED_WASM_HASH="8a8c6a0cdeb282864747287fd3345eabfacae6193f93791a20ad74aec65a3f66"
+
+sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$@" | cut -d' ' -f1
+  else
+    shasum -a 256 "$@" | cut -d' ' -f1
+  fi
+}
 
 PAYER=$(stellar keys address "$PAYER_IDENTITY")
 FREELANCER=$(stellar keys address "$FREELANCER_IDENTITY")
 # The native XLM token contract on this network.
 TOKEN=$(stellar contract id asset --asset native --network "$NETWORK" --rpc-url "$RPC_URL" --network-passphrase "$PASSPHRASE")
 
+# Check the shapes before printing or using them. A CLI answer that
+# is not an address of the right kind means something is off with
+# the local config, and the demo should stop rather than deploy a
+# job naming the wrong parties.
+if ! [[ "$PAYER" =~ ^G[A-Z2-7]{55}$ ]]; then
+  echo "payer identity did not return an account address" >&2
+  exit 1
+fi
+if ! [[ "$FREELANCER" =~ ^G[A-Z2-7]{55}$ ]]; then
+  echo "freelancer identity did not return an account address" >&2
+  exit 1
+fi
+if ! [[ "$TOKEN" =~ ^C[A-Z2-7]{55}$ ]]; then
+  echo "native token lookup did not return a contract id" >&2
+  exit 1
+fi
 if [ "$PAYER" = "$FREELANCER" ]; then
   echo "payer and freelancer identities must be different accounts" >&2
   exit 1
@@ -50,6 +93,13 @@ echo "Building..."
 stellar contract build --locked
 
 WASM=target/wasm32v1-none/release/tahappay.wasm
+BUILT_HASH=$(sha256 "$WASM")
+if [ "$BUILT_HASH" != "$EXPECTED_WASM_HASH" ]; then
+  echo "built wasm hash $BUILT_HASH does not match the published $EXPECTED_WASM_HASH; refusing to deploy" >&2
+  exit 1
+fi
+echo "Wasm hash matches the published pin."
+
 # Two milestones: 3 XLM and 7 XLM, in stroops. Review window one hour,
 # deadline one day from now.
 DEADLINE=$(( $(date +%s) + 86400 ))
@@ -61,6 +111,7 @@ CONTRACT=$(stellar contract deploy \
   --network "$NETWORK" \
   --rpc-url "$RPC_URL" \
   --network-passphrase "$PASSPHRASE" \
+  --inclusion-fee 100000 \
   --resource-fee 500000000 \
   -- \
   --payer "$PAYER" \
@@ -70,20 +121,10 @@ CONTRACT=$(stellar contract deploy \
   --review_window 3600 \
   --deadline "$DEADLINE" \
   --fund_by "$DEADLINE")
-case "$CONTRACT" in
-  *[!A-Z2-7]*)
-    echo "deploy did not return a contract id" >&2
-    exit 1
-    ;;
-esac
-if [ "${#CONTRACT}" -ne 56 ]; then
+if ! [[ "$CONTRACT" =~ ^C[A-Z2-7]{55}$ ]]; then
   echo "deploy did not return a contract id" >&2
   exit 1
 fi
-case "$CONTRACT" in
-  C*) ;;
-  *) echo "deploy did not return a contract id" >&2; exit 1 ;;
-esac
 echo "Contract:   $CONTRACT"
 
 invoke() {
@@ -94,33 +135,38 @@ invoke() {
     --network "$NETWORK" \
     --rpc-url "$RPC_URL" \
     --network-passphrase "$PASSPHRASE" \
+    --inclusion-fee 100000 \
     --resource-fee 50000000 \
     -- "$@"
 }
 
 echo "Checking the deployed job terms before funding..."
 TERMS=$(invoke "$PAYER_IDENTITY" get_job)
-PAYER="$PAYER" FREELANCER="$FREELANCER" TOKEN="$TOKEN" python3 -c '
+# Explicit checks with a nonzero exit, not assert: PYTHONOPTIMIZE
+# strips assert statements, which would turn this into a no-op.
+# The -I flag keeps user site packages and PYTHON* variables out.
+PAYER="$PAYER" FREELANCER="$FREELANCER" TOKEN="$TOKEN" DEADLINE="$DEADLINE" python3 -I -c '
 import json, os, sys
 job = json.load(sys.stdin)
-assert job["payer"] == os.environ["PAYER"], job
-assert job["freelancer"] == os.environ["FREELANCER"], job
-assert job["token"] == os.environ["TOKEN"], job
-assert job["funded"] is False, job
-assert [int(m["amount"]) for m in job["milestones"]] == [30000000, 70000000], job
+def check(condition, label):
+    if not condition:
+        print("terms check failed:", label, file=sys.stderr)
+        sys.exit(1)
+check(job["payer"] == os.environ["PAYER"], "payer")
+check(job["freelancer"] == os.environ["FREELANCER"], "freelancer")
+check(job["token"] == os.environ["TOKEN"], "token")
+check(job["funded"] is False, "funded")
+check([int(m["amount"]) for m in job["milestones"]] == [30000000, 70000000], "amounts")
+check(int(job["total"]) == 100000000, "total")
+check(int(job["review_window"]) == 3600, "review window")
+check(int(job["deadline"]) == int(os.environ["DEADLINE"]), "deadline")
+check(int(job["fund_by"]) == int(os.environ["DEADLINE"]), "fund by")
 ' <<< "$TERMS"
 
 echo "Funding 10 XLM..."
 invoke "$PAYER_IDENTITY" fund
 
 # In a real job this is the SHA-256 of the delivered file or commit.
-sha256() {
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum | cut -d' ' -f1
-  else
-    shasum -a 256 | cut -d' ' -f1
-  fi
-}
 PROOF1=$(printf 'milestone one delivery' | sha256)
 PROOF2=$(printf 'milestone two delivery' | sha256)
 
@@ -148,24 +194,32 @@ stellar contract invoke \
   --network "$NETWORK" \
   --rpc-url "$RPC_URL" \
   --network-passphrase "$PASSPHRASE" \
+  --inclusion-fee 100000 \
   --resource-fee 50000000 \
   -- resolve --index 1 --freelancer_bps 6000
 
-echo "Final job state:"
 FINAL=$(invoke "$PAYER_IDENTITY" get_job)
-echo "$FINAL"
-# Do not print Done on a job that did not actually settle.
-PAYER="$PAYER" FREELANCER="$FREELANCER" TOKEN="$TOKEN" python3 -c '
+# Do not print a settled-looking final state, or Done, on a job that
+# did not actually settle. The checks run first; only then is the
+# state shown.
+PAYER="$PAYER" FREELANCER="$FREELANCER" TOKEN="$TOKEN" DEADLINE="$DEADLINE" python3 -I -c '
 import json, os, sys
 job = json.load(sys.stdin)
+def check(condition, label):
+    if not condition:
+        print("final check failed:", label, file=sys.stderr)
+        sys.exit(1)
 states = [m["state"] for m in job["milestones"]]
-assert states == ["Released", "Resolved"], states
-assert job["funded"] is True
-assert job["payer"] == os.environ["PAYER"]
-assert job["freelancer"] == os.environ["FREELANCER"]
-assert job["token"] == os.environ["TOKEN"]
-assert [int(m["amount"]) for m in job["milestones"]] == [30000000, 70000000]
-assert int(job["total"]) == 100000000
+check(states == ["Released", "Resolved"], "states")
+check(job["funded"] is True, "funded")
+check(job["payer"] == os.environ["PAYER"], "payer")
+check(job["freelancer"] == os.environ["FREELANCER"], "freelancer")
+check(job["token"] == os.environ["TOKEN"], "token")
+check([int(m["amount"]) for m in job["milestones"]] == [30000000, 70000000], "amounts")
+check(int(job["total"]) == 100000000, "total")
+check(int(job["review_window"]) == 3600, "review window")
+check(int(job["deadline"]) == int(os.environ["DEADLINE"]), "deadline")
+check(int(job["fund_by"]) == int(os.environ["DEADLINE"]), "fund by")
 ' <<< "$FINAL"
 BALANCE=$(stellar contract invoke \
   --id "$TOKEN" \
@@ -173,11 +227,17 @@ BALANCE=$(stellar contract invoke \
   --network "$NETWORK" \
   --rpc-url "$RPC_URL" \
   --network-passphrase "$PASSPHRASE" \
+  --inclusion-fee 100000 \
   --resource-fee 50000000 \
   -- balance --id "$CONTRACT")
-echo "Contract balance: $BALANCE"
-[ "$BALANCE" = '"0"' ] || [ "$BALANCE" = "0" ]
+if [ "$BALANCE" != '"0"' ] && [ "$BALANCE" != "0" ]; then
+  echo "contract balance is not zero at the end: $BALANCE" >&2
+  exit 1
+fi
 
+echo "Final job state:"
+echo "$FINAL"
+echo "Contract balance: $BALANCE"
 echo
 echo "Done. Contract id: $CONTRACT"
 echo "Explorer: https://stellar.expert/explorer/$NETWORK/contract/$CONTRACT"
