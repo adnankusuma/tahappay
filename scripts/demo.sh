@@ -6,25 +6,156 @@
 # transaction hash so each step can be checked on an explorer.
 #
 # Needs: stellar CLI, and two funded testnet identities named payer
-# and freelancer (see README).
+# and freelancer (see README). Run it with a clean PATH of absolute
+# directories; it prints the stellar and python3 it resolved.
 set -euo pipefail
+# BASH_ENV names a file bash sources before the first line here,
+# and functions imported through the environment as BASH_FUNC_...
+# entries are defined before it too. Either one could redefine
+# the programs and builtins this script relies on, stellar and
+# python3 included, so both are refused rather than worked
+# around: what they already changed in this shell cannot be
+# undone from inside it. This script defines no functions yet,
+# so any function present now arrived through the environment.
+if [ -n "${BASH_ENV+x}" ]; then
+  echo "refusing to run with BASH_ENV set; unset it and try again" >&2
+  exit 1
+fi
+if [ -n "$(compgen -A function)" ]; then
+  echo "refusing to run with functions imported through the environment (BASH_FUNC_...); unset them and try again" >&2
+  exit 1
+fi
 # Dynamic loader variables can load code into, or steer library
 # resolution for, every program this script runs. They are refused
 # rather than unset: the loader has already applied them to this
 # shell before the first line ran, so clearing them here would
 # protect the children while leaving the shell itself, and anything
-# it already loaded, under settings nobody chose. Unset them in
-# the calling shell and run the demo again.
-for var in LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT "${!DYLD_@}"; do
+# it already loaded, under settings nobody chose. The whole LD_
+# and DYLD_ families are refused by prefix, and GLIBC_TUNABLES
+# with them, not just the well-known names. Unset them in the
+# calling shell and run the demo again.
+for var in "${!LD_@}" "${!DYLD_@}" GLIBC_TUNABLES; do
   if [ -n "${!var+x}" ]; then
     echo "refusing to run with $var set; unset it and try again" >&2
     exit 1
   fi
 done
+# PATH decides which stellar, python3, and core utilities run. A
+# relative or empty entry means the current directory, wherever
+# this script was started from, can supply a planted program
+# under a trusted name, so every entry must be an absolute
+# directory. What the absolute entries contain is still the
+# caller's choice; run with a clean PATH and check the resolved
+# paths printed below.
+if [ -z "${PATH:-}" ]; then
+  echo "refusing to run with PATH unset or empty; set a clean PATH of absolute directories and try again" >&2
+  exit 1
+fi
+path_rest=$PATH
+while :; do
+  case $path_rest in
+    *:*)
+      path_entry=${path_rest%%:*}
+      path_rest=${path_rest#*:}
+      path_more=1
+      ;;
+    *)
+      path_entry=$path_rest
+      path_more=
+      ;;
+  esac
+  case $path_entry in
+    /*) ;;
+    *)
+      printf 'refusing to run with a relative or empty PATH entry (%q); set a clean PATH of absolute directories and try again\n' "$path_entry" >&2
+      exit 1
+      ;;
+  esac
+  [ -n "$path_more" ] || break
+done
+unset path_rest path_entry path_more
+# Resolve every program this script runs to an absolute path now,
+# before anything else executes, and use those paths from here
+# on. A later change of directory cannot then change which
+# program a name means, and the two that matter most, the CLI
+# that signs and the Python that checks the job terms, are
+# printed so they can be checked against what was expected.
+resolve_tool() {
+  local name=$1 path
+  if ! path=$(command -v "$name"); then
+    echo "could not find $name on PATH; refusing" >&2
+    exit 1
+  fi
+  case $path in
+    /*) ;;
+    *)
+      echo "$name resolved to $path, not an absolute path; refusing" >&2
+      exit 1
+      ;;
+  esac
+  if [ ! -x "$path" ] || [ -d "$path" ]; then
+    echo "$name resolved to $path, which is not an executable file; refusing" >&2
+    exit 1
+  fi
+  printf '%s' "$path"
+}
+STELLAR_BIN=$(resolve_tool stellar)
+PYTHON3_BIN=$(resolve_tool python3)
+ENV_BIN=$(resolve_tool env)
+SED_BIN=$(resolve_tool sed)
+MKTEMP_BIN=$(resolve_tool mktemp)
+CAT_BIN=$(resolve_tool cat)
+RM_BIN=$(resolve_tool rm)
+DATE_BIN=$(resolve_tool date)
+CUT_BIN=$(resolve_tool cut)
+if SHA256_BIN=$(command -v sha256sum) && [ -x "$SHA256_BIN" ]; then
+  SHA256_MODE=sum
+elif SHA256_BIN=$(command -v shasum) && [ -x "$SHA256_BIN" ]; then
+  SHA256_MODE=shasum
+else
+  echo "could not find sha256sum or shasum on PATH; refusing" >&2
+  exit 1
+fi
+# CLI calls get a time limit where the timeout command is
+# available, so a hung connection cannot hang the demo forever.
+# Where it is not available the demo still runs, and says so.
+TIMEOUT_BIN=
+for tool_name in timeout gtimeout; do
+  if tool_path=$(command -v "$tool_name") && [ -x "$tool_path" ]; then
+    TIMEOUT_BIN=$tool_path
+    break
+  fi
+done
+unset tool_name tool_path
+if [ -z "$TIMEOUT_BIN" ]; then
+  echo "no timeout command found; CLI calls run without a time limit" >&2
+fi
+echo "Stellar CLI: $STELLAR_BIN"
+echo "Python 3:    $PYTHON3_BIN"
+# A BASH_FUNC_ entry whose name is not a valid function name is
+# not imported as a function, so the check at the top cannot see
+# it. Look at the environment itself as well, now that env and
+# sed are resolved, and refuse any such entry still present.
+bash_func_vars=$("$ENV_BIN" | "$SED_BIN" -n 's/^\(BASH_FUNC_[A-Za-z0-9_]*\)=.*/\1/p')
+if [ -n "$bash_func_vars" ]; then
+  echo "refusing to run with BASH_FUNC_ entries in the environment; unset them and try again" >&2
+  exit 1
+fi
+unset bash_func_vars
 # A planted CDPATH could send this cd into a different tree that
 # happens to hold a scripts directory, so it does not get a say.
 unset CDPATH
-cd -- "$(dirname "$0")/.."
+case $0 in
+  */*)
+    script_dir=${0%/*}
+    [ -n "$script_dir" ] || script_dir=/
+    ;;
+  *)
+    script_dir=.
+    ;;
+esac
+cd -- "$script_dir/.."
+unset script_dir
 
 # Testnet only, hardcoded. This script spends from local identities,
 # so it must never be pointed at mainnet by an environment variable.
@@ -45,7 +176,7 @@ cd -- "$(dirname "$0")/.."
 # contract build or swap the compiler under it. GIT_ variables
 # can point git at other config, hooks, and template directories,
 # which cargo and the CLI may run into while fetching or building.
-PLANTED_VARS=$(env | sed -n 's/^\(STELLAR_[A-Za-z0-9_]*\|CARGO_[A-Za-z0-9_]*\|RUST[A-Za-z0-9_]*\|GIT_[A-Za-z0-9_]*\)=.*/\1/p')
+PLANTED_VARS=$("$ENV_BIN" | "$SED_BIN" -n 's/^\(STELLAR_[A-Za-z0-9_]*\|CARGO_[A-Za-z0-9_]*\|RUST[A-Za-z0-9_]*\|GIT_[A-Za-z0-9_]*\)=.*/\1/p')
 for var in $PLANTED_VARS; do
   unset "$var"
 done
@@ -88,7 +219,8 @@ while :; do
     exit 1
   fi
   [ "$dir" = "/" ] && break
-  dir=$(dirname "$dir")
+  dir=${dir%/*}
+  [ -n "$dir" ] || dir=/
 done
 if [ -e .stellar ] || [ -L .stellar ]; then
   echo "a .stellar entry in the repo root could redirect identities; refusing" >&2
@@ -108,7 +240,7 @@ fi
 # entry, never from the HOME variable, so a planted HOME cannot
 # swap in a different set of identities. The config directory is
 # passed explicitly on every CLI call below.
-PASSWD_HOME=$(python3 -I -c 'import os, pwd; print(pwd.getpwuid(os.getuid()).pw_dir)')
+PASSWD_HOME=$("$PYTHON3_BIN" -I -c 'import os, pwd; print(pwd.getpwuid(os.getuid()).pw_dir)')
 if [ -z "$PASSWD_HOME" ] || [ "${PASSWD_HOME#/}" = "$PASSWD_HOME" ]; then
   echo "could not read the home directory from the passwd entry; refusing" >&2
   exit 1
@@ -136,47 +268,37 @@ FREELANCER_IDENTITY="freelancer"
 # match it exactly before anything is deployed, so this script can
 # never put different code on testnet than the page and the README
 # describe.
-EXPECTED_WASM_HASH="0a232b645da036e7503b4e7d3bdecefb3a3fc54c9cf06770337bf1afdad0413c"
+EXPECTED_WASM_HASH="0c4eaa56dea78a701a7874f9ef7a73e2700d91416bf298a201006f278b3f9c08"
 
 sha256() {
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$@" | cut -d' ' -f1
+  if [ "$SHA256_MODE" = sum ]; then
+    "$SHA256_BIN" "$@" | "$CUT_BIN" -d' ' -f1
   else
-    shasum -a 256 "$@" | cut -d' ' -f1
+    "$SHA256_BIN" -a 256 "$@" | "$CUT_BIN" -d' ' -f1
   fi
 }
 
-# CLI calls get a time limit where the timeout command is
-# available, so a hung connection cannot hang the demo forever.
-# Where it is not available the demo still runs, and says so.
-if command -v timeout >/dev/null 2>&1; then
-  TIMEOUT_BIN="timeout"
-elif command -v gtimeout >/dev/null 2>&1; then
-  TIMEOUT_BIN="gtimeout"
-else
-  echo "no timeout command found; CLI calls run without a time limit" >&2
-  TIMEOUT_BIN=""
-fi
-
 # CLI output is not echoed raw. Anything the CLI or the RPC behind
 # it prints could carry terminal control sequences, so control
-# characters other than tab, newline, and carriage return are
-# stripped before printing. That covers the C1 controls and the
-# bidi override and isolate characters, which arrive as multi-byte
+# characters other than tab and newline are stripped before
+# printing, carriage return included because it overwrites the
+# line just printed. That covers the C1 controls and the bidi
+# marks, overrides, and isolates, which arrive as multi-byte
 # UTF-8 sequences a byte-wise tr cannot name, so the filtering
 # goes through Python 3, which this script already needs. Bytes
 # that are not valid UTF-8 pass through unchanged. Values the
 # script acts on are shape-checked separately.
 print_clean() {
-  printf '%s' "$1" | python3 -I -c '
+  printf '%s' "$1" | "$PYTHON3_BIN" -I -c '
 import sys
 data = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
 kept = [
     c for c in data
-    if c in "\t\n\r"
+    if c in "\t\n"
     or not (
         ord(c) < 0x20
         or 0x7F <= ord(c) <= 0x9F
+        or ord(c) in (0x061C, 0x200E, 0x200F)
         or 0x202A <= ord(c) <= 0x202E
         or 0x2066 <= ord(c) <= 0x2069
     )
@@ -194,28 +316,28 @@ sys.stdout.buffer.write("".join(kept).encode("utf-8", "surrogateescape"))
 run_stellar() {
   local limit="$1"; shift
   local err_file status
-  err_file=$(mktemp)
+  err_file=$("$MKTEMP_BIN")
   if [ -n "$TIMEOUT_BIN" ]; then
     # -k sends KILL ten seconds after the TERM at the limit, so
     # a CLI that ignores TERM still dies instead of hanging the
     # demo past its own time limit.
-    if "$TIMEOUT_BIN" -k 10s "$limit" stellar "$@" 2>"$err_file"; then
+    if "$TIMEOUT_BIN" -k 10s "$limit" "$STELLAR_BIN" "$@" 2>"$err_file"; then
       status=0
     else
       status=$?
     fi
   else
-    if stellar "$@" 2>"$err_file"; then
+    if "$STELLAR_BIN" "$@" 2>"$err_file"; then
       status=0
     else
       status=$?
     fi
   fi
   if [ -s "$err_file" ]; then
-    print_clean "$(cat "$err_file")" >&2
+    print_clean "$("$CAT_BIN" "$err_file")" >&2
     echo >&2
   fi
-  rm -f "$err_file"
+  "$RM_BIN" -f "$err_file"
   return "$status"
 }
 
@@ -266,7 +388,7 @@ echo "Wasm hash matches the published pin."
 
 # Two milestones: 3 XLM and 7 XLM, in stroops. Review window one hour,
 # deadline one day from now.
-DEADLINE=$(( $(date +%s) + 86400 ))
+DEADLINE=$(( $("$DATE_BIN" +%s) + 86400 ))
 
 echo "Deploying..."
 CONTRACT=$(stellar_cli contract deploy \
@@ -343,7 +465,7 @@ TERMS=$(invoke_view "$PAYER_IDENTITY" get_job)
 # Explicit checks with a nonzero exit, not assert: PYTHONOPTIMIZE
 # strips assert statements, which would turn this into a no-op.
 # The -I flag keeps user site packages and PYTHON* variables out.
-PAYER="$PAYER" FREELANCER="$FREELANCER" TOKEN="$TOKEN" DEADLINE="$DEADLINE" python3 -I -c '
+PAYER="$PAYER" FREELANCER="$FREELANCER" TOKEN="$TOKEN" DEADLINE="$DEADLINE" "$PYTHON3_BIN" -I -c '
 import json, os, sys
 job = json.load(sys.stdin)
 def check(condition, label):
@@ -412,7 +534,7 @@ FINAL=$(invoke_view "$PAYER_IDENTITY" get_job)
 # Do not print a settled-looking final state, or Done, on a job that
 # did not actually settle. The checks run first; only then is the
 # state shown.
-PAYER="$PAYER" FREELANCER="$FREELANCER" TOKEN="$TOKEN" DEADLINE="$DEADLINE" python3 -I -c '
+PAYER="$PAYER" FREELANCER="$FREELANCER" TOKEN="$TOKEN" DEADLINE="$DEADLINE" "$PYTHON3_BIN" -I -c '
 import json, os, sys
 job = json.load(sys.stdin)
 def check(condition, label):
@@ -458,7 +580,7 @@ fi
 echo "Final job state:"
 # Re-serialize through the JSON parser instead of echoing the raw
 # CLI answer, so nothing in it can reach the terminal unescaped.
-python3 -I -c 'import json, sys; print(json.dumps(json.load(sys.stdin), indent=2))' <<< "$FINAL"
+"$PYTHON3_BIN" -I -c 'import json, sys; print(json.dumps(json.load(sys.stdin), indent=2))' <<< "$FINAL"
 echo "Contract balance: $BALANCE"
 echo
 echo "Done. Contract id: $CONTRACT"

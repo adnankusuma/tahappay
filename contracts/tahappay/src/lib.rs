@@ -228,7 +228,11 @@ impl TahapPay {
         let contract = env.current_contract_address();
         let before = client.balance(&contract);
         let payer_before = client.balance(&job.payer);
-        if before < 0 || payer_before < 0 {
+        // The payer must actually hold the total. A token that
+        // permits overdrafts would otherwise move the exact amount
+        // and leave the payer below zero, so the escrow would be
+        // backed by a negative balance instead of real funds.
+        if before < 0 || payer_before < job.total {
             return Err(Error::BadAmount);
         }
         client.transfer(&job.payer, &contract, &job.total);
@@ -706,7 +710,12 @@ impl TahapPay {
         let contract = env.current_contract_address();
         let contract_before = client.balance(&contract);
         let recipient_before = client.balance(to);
-        if contract_before < 0 || recipient_before < 0 {
+        // The contract must actually hold the amount. A token that
+        // permits overdrafts would otherwise pay out the exact
+        // amount from an escrow that no longer holds it and leave
+        // the contract below zero, marking a milestone paid with
+        // money that was never there.
+        if contract_before < amount || recipient_before < 0 {
             return Err(Error::BadAmount);
         }
         client.transfer(&contract, to, &amount);

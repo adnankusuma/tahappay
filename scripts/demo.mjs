@@ -37,11 +37,13 @@ import {
 // Error text can carry words the RPC chose, and those words can
 // carry terminal control sequences or direction overrides that
 // rewrite what the person running the demo sees. Strip control
-// characters other than tab and newline, and the bidi override
-// and isolate characters, before anything untrusted is printed.
+// characters other than tab and newline, carriage return
+// included because it overwrites the line just printed, and the
+// bidi marks, overrides, and isolates, before anything
+// untrusted is printed.
 function cleanForTerminal(text) {
   return String(text).replace(
-    /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g,
+    /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,
     "",
   );
 }
@@ -70,15 +72,15 @@ if (!nodeOk) {
 // Dynamic loader variables can load code into Node itself, or
 // steer which libraries it loads, before this script starts. The
 // refusal cannot undo that; it stops the demo signing anything
-// under loader settings it did not choose. The DYLD_ family is
-// the macOS spelling of the same steering, so every variable
-// with that prefix is refused, not just the well-known ones.
+// under loader settings it did not choose. The whole LD_ and
+// DYLD_ families are refused by prefix, not by a list of the
+// well-known names, and GLIBC_TUNABLES with them, because the
+// loader reads all of them before the first line here runs.
 for (const name of Object.keys(process.env)) {
   if (
-    name === "LD_PRELOAD" ||
-    name === "LD_LIBRARY_PATH" ||
-    name === "LD_AUDIT" ||
-    name.startsWith("DYLD_")
+    name.startsWith("LD_") ||
+    name.startsWith("DYLD_") ||
+    name === "GLIBC_TUNABLES"
   ) {
     throw new Error(`refusing to run with ${name} set; unset it and try again`);
   }
@@ -129,7 +131,11 @@ for (const name of [
 // Node has already applied them by the time this runs, so the
 // refusal cannot undo a preload; it stops the demo signing
 // anything under settings it did not choose.
-for (const name of ["NODE_OPTIONS", "NODE_PATH"]) {
+// NODE_COMPILE_CACHE points Node at a directory of cached
+// compiled modules. A planted cache could hand back bytecode
+// that is not what the SDK files on disk say, so it is refused
+// with the other two.
+for (const name of ["NODE_OPTIONS", "NODE_PATH", "NODE_COMPILE_CACHE"]) {
   if (name in process.env) {
     throw new Error(`refusing to run with ${name} set; unset it and try again`);
   }
@@ -499,8 +505,9 @@ async function send(tx, signers) {
   }
   // Cross-check inclusion on Horizon, a second service. The RPC
   // that accepted the envelope could echo it back with a fabricated
-  // success; Horizon agreeing on the hash, the success flag, and
-  // the exact envelope is much harder to fake.
+  // success; Horizon agreeing on the hash, the success flag, the
+  // exact envelope, and the result carrying the return value
+  // hash is much harder to fake.
   const envelopeB64 = prepared.toEnvelope().toXdr("base64");
   let horizon = null;
   for (let attempt = 0; attempt < 15 && !horizon; attempt++) {
@@ -513,6 +520,77 @@ async function send(tx, signers) {
   }
   if (!horizon || horizon.successful !== true || horizon.envelope_xdr !== envelopeB64) {
     throw new Error(`Horizon does not confirm transaction ${expectedHash}`);
+  }
+  // The return value this script acts on, the deployed contract
+  // id and the final job and balance readings included, comes
+  // out of the RPC transaction meta, so it is bound to the
+  // Horizon answer before it is believed. The transaction
+  // result must match byte for byte. Horizon no longer returns
+  // the transaction meta itself, but the result it does return
+  // carries the operation success hash, which is the hash of
+  // the return value and contract events together; the RPC
+  // return value and events must hash to exactly that value.
+  // When a Horizon answer does carry the meta, it must match
+  // the RPC meta byte for byte as well. Any missing piece
+  // fails here rather than passing on the envelope alone.
+  const rpcMeta =
+    typeof result.resultMetaXdr === "string"
+      ? result.resultMetaXdr
+      : result.resultMetaXdr?.toXdr?.("base64");
+  const rpcResult =
+    typeof result.resultXdr === "string"
+      ? result.resultXdr
+      : result.resultXdr?.toXdr?.("base64");
+  if (typeof horizon.result_xdr !== "string" || typeof rpcResult !== "string") {
+    throw new Error(
+      `Horizon or RPC answer for transaction ${expectedHash} carries no result to compare`,
+    );
+  }
+  if (horizon.result_xdr !== rpcResult) {
+    throw new Error(
+      `refusing to believe return value: Horizon and RPC disagree on the result of transaction ${expectedHash}`,
+    );
+  }
+  if (horizon.result_meta_xdr != null) {
+    if (typeof horizon.result_meta_xdr !== "string" ||
+        typeof rpcMeta !== "string" ||
+        horizon.result_meta_xdr !== rpcMeta) {
+      throw new Error(
+        `refusing to believe return value: Horizon and RPC disagree on the result meta of transaction ${expectedHash}`,
+      );
+    }
+  }
+  let successHash = null;
+  try {
+    const horizonResult = xdr.TransactionResult.fromXdr(horizon.result_xdr, "base64");
+    const opResult =
+      horizonResult.result?.results?.[0]?.tr?.invokeHostFunctionResult;
+    if (opResult?.type === "invokeHostFunctionSuccess") {
+      successHash = Buffer.from(opResult.value?.value ?? opResult.value).toString("hex");
+    }
+  } catch {
+    successHash = null;
+  }
+  const contractEvents =
+    result.events?.contractEventsXdr?.[0] ??
+    result.resultMetaXdr?.value?.sorobanMeta?.events;
+  if (!successHash || !result.returnValue || !Array.isArray(contractEvents)) {
+    throw new Error(
+      `Horizon or RPC answer for transaction ${expectedHash} carries no return value hash to compare`,
+    );
+  }
+  const preimageHash = Buffer.from(
+    hash(
+      new xdr.InvokeHostFunctionSuccessPreImage({
+        returnValue: result.returnValue,
+        events: contractEvents,
+      }).toXdr(),
+    ),
+  ).toString("hex");
+  if (preimageHash !== successHash) {
+    throw new Error(
+      `refusing to believe return value: it does not hash to the success hash Horizon reports for transaction ${expectedHash}`,
+    );
   }
   return { hash: sent.hash, result };
 }
@@ -554,7 +632,7 @@ console.log("WASM hash: ", wasmHashHex);
 // web page. There is no environment override: a variable that can
 // replace the expected hash would let a stale or swapped artifact
 // deploy under a check that looks like it passed.
-const PINNED_WASM_HASH = "0a232b645da036e7503b4e7d3bdecefb3a3fc54c9cf06770337bf1afdad0413c";
+const PINNED_WASM_HASH = "0c4eaa56dea78a701a7874f9ef7a73e2700d91416bf298a201006f278b3f9c08";
 if (PINNED_WASM_HASH !== wasmHashHex) {
   throw new Error(
     `wasm hash ${wasmHashHex} != pinned ${PINNED_WASM_HASH}; rebuild with stellar contract build --locked`,

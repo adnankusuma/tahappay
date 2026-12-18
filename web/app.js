@@ -37,8 +37,14 @@
         "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF", "0");
       if (probeAccount.accountId() !==
             "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF" ||
-          probeAccount.sequenceNumber() !== "0" ||
-          typeof probeAccount.incrementSequenceNumber !== "function") {
+          probeAccount.sequenceNumber() !== "0") {
+        return false;
+      }
+      // TransactionBuilder increments the source account sequence
+      // when it builds, so the increment has to actually move
+      // the number, not just exist as a function.
+      probeAccount.incrementSequenceNumber();
+      if (probeAccount.sequenceNumber() !== "1") {
         return false;
       }
       if (typeof xdr?.LedgerKey?.prototype?.toXdr !== "function") {
@@ -53,9 +59,12 @@
           durability: xdr.ContractDataDurability.persistent,
         }),
       );
-      return typeof probeKey?.toXdr === "function" &&
-        typeof probeKey.toXdr("base64") === "string" &&
-        probeKey.toXdr("base64").length > 0;
+      // The exact serialized key for the zero contract instance,
+      // as the pinned bundle produces it. A bundle that
+      // serializes some other key would ask the RPC about the
+      // wrong entry while looking healthy.
+      return probeKey?.toXdr?.("base64") ===
+        "AAAABgAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABQAAAAB";
     } catch {
       return false;
     }
@@ -107,7 +116,7 @@
   // The wasm hash of the TahapPay contract this page knows how to
   // read, as published in the README. A look-alike contract that
   // returns a perfect job shape but runs different code is refused.
-  const EXPECTED_WASM_HASH = "0a232b645da036e7503b4e7d3bdecefb3a3fc54c9cf06770337bf1afdad0413c";
+  const EXPECTED_WASM_HASH = "0c4eaa56dea78a701a7874f9ef7a73e2700d91416bf298a201006f278b3f9c08";
   // A well-known unfunded account works as the simulation source; the
   // call is read-only and never submitted.
   const SIM_SOURCE = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
@@ -188,7 +197,11 @@
     const deadlineBound = ledgerTime !== null && ledgerTime !== undefined
       ? ledgerTime + 5 * 365 * 24 * 3600 + 60
       : readerNow + 5 * 365 * 24 * 3600 + 366 * 86400;
-    if (deadline === null || deadline <= 0 ||
+    // No real job predates Stellar itself. The same absolute
+    // floor the ledger close time check uses applies to every
+    // time in the job, so a look-alike cannot park its times
+    // near the epoch and pass the relative bounds below.
+    if (deadline === null || deadline <= 1_400_000_000 ||
         deadline > deadlineBound) return null;
     const fundBy = asCount(job.fund_by);
     // The deadline is at most five years after creation, so five
@@ -198,7 +211,8 @@
     // second itself, when the deadline is exactly five years out,
     // so equality is allowed there and only below is refused.
     const earliest = deadline - 5 * 365 * 24 * 3600;
-    if (fundBy === null || fundBy <= earliest || fundBy > deadline) return null;
+    if (fundBy === null || fundBy <= 1_400_000_000 ||
+        fundBy <= earliest || fundBy > deadline) return null;
     if (!Array.isArray(job.milestones)) return null;
     if (job.milestones.length < 1 || job.milestones.length > 10) return null;
     let total = 0n;
@@ -231,8 +245,8 @@
         const submittedBound = ledgerTime !== null && ledgerTime !== undefined
           ? ledgerTime + 60
           : readerNow + 366 * 86400;
-        if (submittedAt < earliest || submittedAt >= deadline ||
-            submittedAt > submittedBound) return null;
+        if (submittedAt <= 1_400_000_000 || submittedAt < earliest ||
+            submittedAt >= deadline || submittedAt > submittedBound) return null;
         // Milestones are delivered in order, so submission times
         // never go backwards along the list.
         if (submittedAt < lastSubmittedAt) return null;
@@ -513,6 +527,36 @@
         }),
       );
       const entries = await server.getLedgerEntries(instanceKey);
+      const readJob = async () => {
+        const tx = new TransactionBuilder(new Account(SIM_SOURCE, "0"), {
+          fee: BASE_FEE,
+          networkPassphrase: Networks.TESTNET,
+        })
+          .addOperation(new Contract(contractId).call("get_job"))
+          .setTimeout(30)
+          .build();
+        return server.simulateTransaction(tx);
+      };
+      const sim = await readJob();
+      if (seq !== lookupSeq) return;
+      // Restore comes first, as with the other simulations: a
+      // restore reply may not carry a usable latestLedger, and
+      // archived storage is the verdict either way.
+      if (rpc.Api.isSimulationRestore(sim)) {
+        throw archived();
+      }
+      // The instance verdicts wait until the instance reading is
+      // known to come from about the same ledger as the job
+      // reading. An entries reply from a lagging node can show
+      // no entry, or the code from before an upgrade, for a
+      // contract the simulation just read fine; calling that
+      // not found or different code would blame the contract
+      // for the node's lag. A genuinely missing contract still
+      // lands on the not-found message below: its simulation
+      // errors, the ledgers agree, and the empty entry list is
+      // then believed.
+      const instanceLedger = entries?.latestLedger;
+      checkLedger(instanceLedger, sim.latestLedger);
       const entryCount = entries?.entries?.length;
       if (entryCount === 0) {
         throw refused(
@@ -542,26 +586,9 @@
           "Refused: that contract runs different code than the published TahapPay contract.",
         );
       }
-      const instanceLedger = entries.latestLedger;
-      const readJob = async () => {
-        const tx = new TransactionBuilder(new Account(SIM_SOURCE, "0"), {
-          fee: BASE_FEE,
-          networkPassphrase: Networks.TESTNET,
-        })
-          .addOperation(new Contract(contractId).call("get_job"))
-          .setTimeout(30)
-          .build();
-        return server.simulateTransaction(tx);
-      };
-      const sim = await readJob();
-      if (rpc.Api.isSimulationRestore(sim)) {
-        throw archived();
-      }
       if (rpc.Api.isSimulationError(sim)) {
         throw new Error(sim.error);
       }
-      if (seq !== lookupSeq) return;
-      checkLedger(instanceLedger, sim.latestLedger);
       // The ledger close time the time verdicts rest on. It has
       // to come from about the same ledger as the job read, under
       // the same consistency check as every other reading here.

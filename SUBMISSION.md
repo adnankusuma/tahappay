@@ -34,7 +34,7 @@ no indexer.
 ## It runs
 
 Testnet contract:
-CDX754HNTYBY3PUEOV67HN353F5V5SFPC4ESGGDXIPSBEQZRY4KWU7XV
+CA4FVBGZ7U3ZW5QTRGBSQMCTXW5QGF64IA6JYURIHK7BZWOGVKST7YUF
 
 That job funded 10 XLM across two milestones. The first was submitted
 and approved. The second was submitted, disputed, and settled 60/40
@@ -51,7 +51,7 @@ wasm hash. Repository: https://github.com/adnankusuma/tahappay
 
 ## Testing
 
-Thirty-seven contract tests, all passing. They cover the happy path, the
+Thirty-nine contract tests, all passing. They cover the happy path, the
 silent-payer claim at the exact second the window ends, a dispute
 freezing both sides out, delivering a later milestone while an
 earlier one is disputed, mutual cancel, split rounding where the
@@ -69,7 +69,9 @@ bound to the signed refund, dispute-all bound to the exact signed set of indexes
 funding expiry, one-of-two signatures failing, a
 fee-skimming token payout reverting in full, funding that a
 fee-on-top token tries to overcharge the payer for reverting in
-full, and calls failing without the right signature.
+full, funding and payout reverting when the sender does not
+hold the amount against a token that permits overdrafts, and
+calls failing without the right signature.
 
 ## What is not done
 

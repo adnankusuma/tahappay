@@ -80,7 +80,7 @@ and the web page server, and bash for the shell demo. Dependency versions are lo
 cargo test --locked
 ```
 
-Thirty-seven tests cover the happy path, the silent-payer claim at the exact
+Thirty-nine tests cover the happy path, the silent-payer claim at the exact
 second the window ends, disputes, delivering a later milestone while
 an earlier one is disputed, mutual cancel of pending milestones,
 split rounding (dust goes to the payer, the two payouts always add
@@ -104,8 +104,11 @@ funding after the agreed fund-by time, one of two signatures not
 enough for a both-sides call including both sweeps, a payout that a
 fee-skimming token tries to short-change reverting in full,
 funding that a fee-on-top token tries to overcharge the payer
-for reverting in full, and every mutating call failing without
-the right signature.
+for reverting in full, funding from a payer who does not hold
+the total and a payout from an escrow drained below the
+milestone both reverting against a token that permits
+overdrafts, and every mutating call failing without the right
+signature.
 
 ## Run it on testnet
 
@@ -134,17 +137,19 @@ defeat the cross-checks between them. The same goes for
 or `OPENSSL_ENGINES` set with any value, because each of those can
 change which certificates are trusted or load code into the TLS
 stack. It also refuses with
-`NODE_OPTIONS` or `NODE_PATH` set, with any value, because those
-can preload code and steer module resolution for the SDK
-dependencies; Node applies them before the script starts, so the
-refusal stops the demo signing under them rather than undoing
-them. The dynamic loader variables `LD_PRELOAD`,
-`LD_LIBRARY_PATH`, and `LD_AUDIT`, and every `DYLD_` variable,
-are refused the same way, because they can load code into Node
-itself or steer which libraries it loads before the script
-starts. Redirects are refused too: the demo's own Horizon and
-friendbot requests and its RPC client follow none, so the
-servers it names are the servers that answer. Proxy variables are allowed
+`NODE_OPTIONS`, `NODE_PATH`, or `NODE_COMPILE_CACHE` set, with
+any value, because those can preload code, steer module
+resolution for the SDK dependencies, or hand back cached
+bytecode that is not what the SDK files on disk say; Node
+applies them before the script starts, so the refusal stops
+the demo signing under them rather than undoing them. Every
+dynamic loader variable is refused the same way, the whole
+`LD_` and `DYLD_` families by prefix and `GLIBC_TUNABLES` with
+them, because they can load code into Node itself or steer
+which libraries it loads before the script starts. Redirects
+are refused too: the demo's own Horizon and friendbot
+requests and its RPC client follow none, so the servers it
+names are the servers that answer. Proxy variables are allowed
 in general: for the https services the demo talks to, a proxy only
 opens a CONNECT tunnel and the TLS session runs end to end through
 it, so the proxy cannot read or forge the answers. The exception
@@ -160,8 +165,15 @@ identities named `payer` and `freelancer`:
 ```bash
 stellar keys generate payer --network testnet --fund
 stellar keys generate freelancer --network testnet --fund
-bash scripts/demo.sh
+PATH=/usr/local/bin:/usr/bin:/bin bash scripts/demo.sh
 ```
+
+Run it with a clean `PATH` like that, adjusting the directories
+to where the Stellar CLI and Python 3 actually live. The script
+refuses a `PATH` with a relative or empty entry, resolves the
+programs it runs to absolute paths before doing anything else,
+and prints the Stellar CLI and Python 3 it resolved so they can
+be checked.
 
 The shell demo needs Stellar CLI 30.1.0, the version the recorded
 run used, and Python 3, which it uses to read the passwd entry and
@@ -169,14 +181,18 @@ to check the job terms the CLI returns. Generate the identities
 from a normal shell, with no `XDG_CONFIG_HOME` set, so they land
 in `.config/stellar` under your account home directory; that is
 where the script reads them from, by an explicit config directory
-taken from the passwd entry. It refuses to run with the dynamic
-loader variables `LD_PRELOAD`, `LD_LIBRARY_PATH`, or `LD_AUDIT`
-set, or with any `DYLD_` variable set, rather than clearing
+taken from the passwd entry. It refuses to run with any dynamic
+loader variable set, the whole `LD_` and `DYLD_` families by
+prefix and `GLIBC_TUNABLES` with them, rather than clearing
 them: the loader has already applied them to the shell before
 the script starts, so clearing them would only protect the
-programs it runs. The script clears the rest of its environment
-before it does anything else: `CDPATH`, every `STELLAR_`,
-`CARGO_`, `RUST`, and `GIT_` variable by prefix (which covers
+programs it runs. The same goes for `BASH_ENV` and for
+functions imported through the environment as `BASH_FUNC_...`
+entries, either of which could redefine the programs the
+script relies on before its first line runs. The script clears
+the rest of its environment before it does anything else:
+`CDPATH`, every `STELLAR_`, `CARGO_`, `RUST`, and `GIT_`
+variable by prefix (which covers
 `RUSTFLAGS`, `RUST_LOG`, the rustc wrappers, the cargo and
 rustup home and toolchain pointers, and the git config, hook,
 and template pointers), the XDG base directory variables
@@ -187,7 +203,8 @@ and template pointers), the XDG base directory variables
 the toolchain pointers a build script might call, `CC`, `CXX`,
 `CPP`, `AS`, `AR`, `LD`, `RANLIB`, `STRIP`, `NM`, `OBJCOPY`,
 and `OBJDUMP`, each in its plain, `HOST_`, `TARGET_`, and
-`_FOR_BUILD` spellings. It refuses
+`_FOR_BUILD` spellings, except `LD_FOR_BUILD`, which the
+`LD_` refusal above already stops. It refuses
 to run, rather than guess, when a `.env` file sits in the repo
 root or any directory above it, when a `.stellar` entry or a
 `.cargo/config` or `.cargo/config.toml` sits in the repo root,
@@ -200,16 +217,16 @@ published pin.
 
 A run from 18 December 2026, if you would rather inspect than deploy:
 
-- Contract: `CDX754HNTYBY3PUEOV67HN353F5V5SFPC4ESGGDXIPSBEQZRY4KWU7XV`
-- Deploy: `0b2b317e0111afd48825f0871ea6655fa184f14bc5ae87e4d009e7d4222b5de8`
-- Fund: `48d0972aca73f40b82578ef203ffda4337cd5e6ac6dba07b396760fde9f44d8e`
-- Submit milestone 1: `38e90af7899974f196c70418f95eb263dcb406f5ac34be740b3022fa8bb3dd5b`
-- Approve milestone 1: `dd2a89389209872c56e7461bc44ce1f28316e35b5bd31c2781de44b3018e18de`
-- Submit milestone 2: `f3410b9aaa3de5b2c9e085dff487fcc40127c70f191112ed075537d11351af85`
-- Dispute milestone 2: `90ad8b3cdd915f0f9f27960bab1f4167b93842556aeeb84be20cd94604d15ae2`
-- Resolve 60/40: `707d088b44d982c6f4a4e29929c7ea36dda1f087fe53e3eb0ab536a9e5ec88e4`
+- Contract: `CA4FVBGZ7U3ZW5QTRGBSQMCTXW5QGF64IA6JYURIHK7BZWOGVKST7YUF`
+- Deploy: `f07e4ccca44a08801627c069a98bf1194db9983567ce2db0f7e6bfbe8e8d262c`
+- Fund: `f2d8984896defe039e2b68be3e3be27ddf9b1335c7012d12dcb4a2cbd8c4db43`
+- Submit milestone 1: `4364117511d07602dff1ef8bd5cfe88865aae1237195e774d52ca0d33aee4450`
+- Approve milestone 1: `0235a6196041a26ac232fbc0ecf94a447bc3a487f8aa2ca26fd401c66ca33d15`
+- Submit milestone 2: `460e2da660801af4ccff515b2dc6b180a3d3c8180da6dc3c13a92f5ccd92415c`
+- Dispute milestone 2: `53c9c84f7047ee02e237b64ff472b50f5e9afcc93b768ce90ab27fed8fb1e520`
+- Resolve 60/40: `03565c29b1cc280e87e59f5dcb1a205aa4405e9b8194ce1d982e65400909e169`
 
-Contract wasm hash: `0a232b645da036e7503b4e7d3bdecefb3a3fc54c9cf06770337bf1afdad0413c`. The web page refuses to
+Contract wasm hash: `0c4eaa56dea78a701a7874f9ef7a73e2700d91416bf298a201006f278b3f9c08`. The web page refuses to
 render a job whose contract code does not match this hash.
 
 Milestone 1 ended Released, milestone 2 ended Resolved, and the
@@ -228,7 +245,10 @@ SHA-256 is
 `22e181ee26d454b446b6ce1906842d007d59a3747d9e6a87109c45749eb367d7`,
 and CI compares it against the installed package on every run. The
 SDK is Apache-2.0 licensed; the licence text sits next to the
-bundle in `web/vendor/LICENSE-stellar-sdk`. No build step:
+bundle in `web/vendor/LICENSE-stellar-sdk`. The page is
+read-only, and if the hosting allows response headers,
+`frame-ancestors 'none'` belongs in a header there, since a
+meta content security policy cannot set it. No build step:
 
 ```bash
 python3 -m http.server --directory web 8000
@@ -265,11 +285,14 @@ python3 -m http.server --directory web 8000
   review window is for.
 - The token is assumed to be a standard Stellar asset, and both
   sides pin its exact contract address before work starts. Funding
-  checks the contract actually received the full amount and the
-  payer was debited exactly that amount, and every payout checks
-  the exact amount left the contract and arrived, so a
-  fee-skimming token reverts instead of leaving the escrow short,
-  overcharging the payer, or underpaying the freelancer. A
+  checks the payer actually holds the full amount, the contract
+  received exactly that amount, and the payer was debited
+  exactly that amount, and every payout checks the contract
+  holds the amount and the exact amount left it and arrived, so
+  a fee-skimming or overdraft-permitting token reverts instead
+  of leaving the escrow short, overcharging the payer,
+  underpaying the freelancer, or paying out of an escrow that
+  no longer holds the milestone. A
   token that lies about its own balances is outside that
   protection. A classic asset still needs the freelancer to
   hold a trustline before payouts can land, and
@@ -309,9 +332,11 @@ python3 -m http.server --directory web 8000
 - The shell demo's final checks trust the single hardcoded RPC it
   talks to; unlike the JavaScript demo, it does not cross-check
   them against Horizon.
-- The shell demo trusts `PATH` and the shell it runs in, including
-  any functions imported through the environment, to provide the
-  real Stellar CLI, Python 3, and core utilities.
+- The shell demo refuses relative or empty `PATH` entries,
+  `BASH_ENV`, and functions imported through the environment,
+  and prints the Stellar CLI and Python 3 it resolved, but the
+  absolute `PATH` directories are still the caller's choice:
+  run it with a clean `PATH` and check the printed paths.
 - The shell demo refuses to run when `HOME` differs from the
   passwd-entry home, which is a real limitation in containers and
   SSO setups where the two legitimately disagree.

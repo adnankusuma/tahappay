@@ -1193,3 +1193,76 @@ fn dispute_all_signed_set_cannot_slide_to_a_same_size_set() {
         );
     }
 }
+
+#[test]
+fn funding_from_a_payer_who_does_not_hold_the_total_reverts() {
+    // The fee token double permits overdrafts: its transfer moves
+    // the exact amount whatever the sender holds. A payer holding
+    // 400 against a 500 total must not fund the job into a
+    // negative balance.
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().with_mut(|ledger| ledger.timestamp = 1_000_000);
+    let payer = Address::generate(&env);
+    let freelancer = Address::generate(&env);
+    let token = env.register(FeeToken, (payer.clone(), 400i128));
+    let contract = env.register(
+        TahapPay,
+        (
+            payer.clone(),
+            freelancer.clone(),
+            token.clone(),
+            Vec::from_array(&env, [500i128]),
+            3600u64,
+            1_086_400u64,
+            1_086_400u64,
+        ),
+    );
+    let client = TahapPayClient::new(&env, &contract);
+    let fee = FeeTokenClient::new(&env, &token);
+
+    assert_eq!(client.try_fund(), Err(Ok(Error::BadAmount)));
+    assert!(!client.get_job().funded);
+    assert_eq!(fee.balance(&payer), 400);
+    assert_eq!(fee.balance(&contract), 0);
+}
+
+#[test]
+fn payout_from_an_escrow_below_the_milestone_reverts() {
+    // Same overdraft-permitting token on the payout side. The job
+    // funds honestly, then the escrow is drained to 100 under a
+    // 500 milestone. Approving must revert and leave the
+    // milestone submitted, not pay 500 out of 100.
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().with_mut(|ledger| ledger.timestamp = 1_000_000);
+    let payer = Address::generate(&env);
+    let freelancer = Address::generate(&env);
+    let token = env.register(FeeToken, (payer.clone(), 10_000i128));
+    let contract = env.register(
+        TahapPay,
+        (
+            payer.clone(),
+            freelancer.clone(),
+            token.clone(),
+            Vec::from_array(&env, [500i128]),
+            3600u64,
+            1_086_400u64,
+            1_086_400u64,
+        ),
+    );
+    let client = TahapPayClient::new(&env, &contract);
+    let fee = FeeTokenClient::new(&env, &token);
+    client.fund();
+    client.submit_proof(&0, &hash(&env, 73));
+    fee.transfer(&contract, &payer, &400);
+    assert_eq!(fee.balance(&contract), 100);
+
+    assert_eq!(client.try_approve(&0, &hash(&env, 73)), Err(Ok(Error::BadAmount)));
+    assert_eq!(
+        client.get_job().milestones.get_unchecked(0).state,
+        MilestoneState::Submitted
+    );
+    assert_eq!(fee.balance(&contract), 100);
+    assert_eq!(fee.balance(&freelancer), 0);
+}
