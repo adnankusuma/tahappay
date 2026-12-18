@@ -27,12 +27,12 @@ jobs:
       # from counting test attributes in the source: a test that
       # is compiled out or filtered away must fail this job, not
       # pass quietly with fewer tests than the README claims.
-      - name: Contract tests, at least 36 passing
+      - name: Contract tests, at least 37 passing
         run: |
           cargo test --locked 2>&1 | tee /tmp/cargo-test.log
           passed=$(grep -Eo '[0-9]+ passed' /tmp/cargo-test.log | awk '{ total += $1 } END { print total + 0 }')
           echo "tests passed: $passed"
-          test "$passed" -ge 36
+          test "$passed" -ge 37
 
   # Verification runs in its own job on a fresh checkout. It never
   # runs the pull request test code first, so nothing a test does
@@ -70,16 +70,32 @@ jobs:
       # live in .npmrc, and the flag repeats the first one, so
       # deleting either copy is caught here or still covered.
       # The .gitignore lines keep build output, dependencies,
-      # and local secret-shaped files out of the tree.
+      # and local secret-shaped files out of the tree. Both files
+      # are compared byte for byte, not grepped for the lines
+      # that should be there: an appended ignore-scripts=false
+      # would override the setting above it, and an appended
+      # negation would un-ignore a secret-shaped file, while a
+      # grep for the good lines still passed. The toolchain file
+      # and the package scripts are pinned the same way, so a
+      # drifted channel, target list, or script string fails
+      # here instead of quietly changing what CI and the demo
+      # run.
       - name: Guard files carry their settings
         run: |
-          grep -qx 'ignore-scripts=true' .npmrc
-          grep -qx 'engine-strict=true' .npmrc
-          for line in 'target/' 'node_modules/' '.env' '.stellar/' '.cargo/'; do
-            grep -qxF "$line" .gitignore || {
-              echo ".gitignore is missing the $line line" >&2; exit 1
-            }
-          done
+          printf 'engine-strict=true\nignore-scripts=true\n' | cmp - .npmrc
+          printf '%s\n' 'target/' 'node_modules/' '.env' '.env.*' \
+            '!.env.example' '.envrc' '*.pem' '*.key' '.stellar/' \
+            '.config/' '.cargo/' | cmp - .gitignore
+          printf '[toolchain]\nchannel = "1.100.1"\ntargets = ["wasm32v1-none"]\n' \
+            | cmp - rust-toolchain.toml
+          python3 -c '
+          import json, sys
+          scripts = json.load(open("package.json")).get("scripts")
+          expected = {"demo": "node scripts/demo.mjs", "test": "cargo test --locked"}
+          if scripts != expected:
+              print("package.json scripts drifted:", scripts, file=sys.stderr)
+              sys.exit(1)
+          '
       - run: npm ci --ignore-scripts
       # The vendored browser bundle must be the exact dist file of
       # the locked SDK version, not a copy that drifted.
@@ -140,18 +156,25 @@ jobs:
 
       # The recorded demo contract id is copied into the README,
       # the submission text, and the web page prefill. All three
-      # copies must name the same contract.
+      # copies must name the same contract, and that contract is
+      # pinned here as well: agreement among the copies alone
+      # would let all three drift to a different contract
+      # together. Redeploying the demo means updating this pin
+      # in the same change as the three copies.
       - name: Contract id copies agree
         run: |
           readme=$(sed -n 's/^- Contract: `\([A-Z2-7]\{56\}\)`.*/\1/p' README.md)
           submission=$(sed -n 's/^\([A-Z2-7]\{56\}\)$/\1/p' SUBMISSION.md)
           web=$(sed -n 's/.*value="\([A-Z2-7]\{56\}\)".*/\1/p' web/index.html)
+          pinned=CDX754HNTYBY3PUEOV67HN353F5V5SFPC4ESGGDXIPSBEQZRY4KWU7XV
           echo "README:        $readme"
           echo "SUBMISSION.md: $submission"
           echo "web prefill:   $web"
+          echo "pinned here:   $pinned"
           test -n "$readme"
           test "$readme" = "$submission"
           test "$readme" = "$web"
+          test "$readme" = "$pinned"
       # The demo environment refusals, exercised without network.
       # The script is copied into a nested directory with no
       # target directory beside it, so a run that passes the
@@ -168,6 +191,8 @@ jobs:
               -u NODE_OPTIONS -u NODE_PATH -u NODE_USE_SYSTEM_CA \
               -u SSL_CERT_FILE -u SSL_CERT_DIR \
               -u OPENSSL_CONF -u OPENSSL_MODULES -u OPENSSL_ENGINES \
+              -u LD_PRELOAD -u LD_LIBRARY_PATH -u LD_AUDIT \
+              -u DYLD_INSERT_LIBRARIES -u DYLD_LIBRARY_PATH \
               -u http_proxy -u https_proxy -u all_proxy \
               -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u RPC_URL \
               "$@" node "$guard_dir/nested/demo.mjs" 2>&1
@@ -208,6 +233,11 @@ jobs:
           expect_refusal "OPENSSL_CONF" OPENSSL_CONF=/dev/null
           expect_refusal "OPENSSL_MODULES" OPENSSL_MODULES=/tmp
           expect_refusal "OPENSSL_ENGINES" OPENSSL_ENGINES=/tmp
+          expect_refusal "LD_PRELOAD" LD_PRELOAD=/tmp/planted.so
+          expect_refusal "LD_LIBRARY_PATH" LD_LIBRARY_PATH=/tmp/planted
+          expect_refusal "LD_AUDIT" LD_AUDIT=/tmp/planted.so
+          expect_refusal "DYLD_INSERT_LIBRARIES" DYLD_INSERT_LIBRARIES=/tmp/planted.dylib
+          expect_refusal "DYLD_LIBRARY_PATH" DYLD_LIBRARY_PATH=/tmp/planted
           expect_refusal "proxy with plaintext local RPC" \
             https_proxy=http://127.0.0.1:9 RPC_URL=http://127.0.0.1:8000
           expect_allowed "proxy with the default https RPC" \
@@ -343,6 +373,8 @@ jobs:
               -u NODE_OPTIONS -u NODE_PATH -u NODE_USE_SYSTEM_CA \
               -u SSL_CERT_FILE -u SSL_CERT_DIR \
               -u OPENSSL_CONF -u OPENSSL_MODULES -u OPENSSL_ENGINES \
+              -u LD_PRELOAD -u LD_LIBRARY_PATH -u LD_AUDIT \
+              -u DYLD_INSERT_LIBRARIES -u DYLD_LIBRARY_PATH \
               -u http_proxy -u https_proxy -u all_proxy \
               -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
               RPC_URL="http://127.0.0.1:$port/rpc" \
@@ -396,34 +428,66 @@ jobs:
           cat > "$fake_dir/stellar" <<'FAKE'
           #!/usr/bin/env bash
           printf '%s\n' "$*" >> "$FAKE_STELLAR_LOG"
-          env | grep -E '^(STELLAR_|CARGO_|RUST|GIT_|OPENSSL_(CONF|MODULES|ENGINES)=|SSL_CERT_|XDG_(CONFIG_HOME|DATA_HOME|CACHE_HOME|STATE_HOME|RUNTIME_DIR|CONFIG_DIRS|DATA_DIRS)=|CDPATH=|(HOST_|TARGET_)?(CC|CXX|CPP|AS|AR|LD|RANLIB|STRIP|NM|OBJCOPY|OBJDUMP)=|(CC|CXX|CPP|AS|AR|LD|RANLIB|STRIP|NM|OBJCOPY|OBJDUMP)_FOR_BUILD=)' \
+          env | grep -E '^(STELLAR_|CARGO_|RUST|GIT_|OPENSSL_(CONF|MODULES|ENGINES)=|SSL_CERT_|XDG_(CONFIG_HOME|DATA_HOME|CACHE_HOME|STATE_HOME|RUNTIME_DIR|CONFIG_DIRS|DATA_DIRS)=|CDPATH=|LD_(PRELOAD|LIBRARY_PATH|AUDIT)=|DYLD_[A-Za-z0-9_]*=|(HOST_|TARGET_)?(CC|CXX|CPP|AS|AR|LD|RANLIB|STRIP|NM|OBJCOPY|OBJDUMP)=|(CC|CXX|CPP|AS|AR|LD|RANLIB|STRIP|NM|OBJCOPY|OBJDUMP)_FOR_BUILD=)' \
             | sed 's/^/LEAK /' >> "$FAKE_STELLAR_LOG" || true
           case "$*" in
-            *"keys address"*" payer") echo "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" ;;
-            *"keys address"*" freelancer") echo "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB" ;;
-            *"contract id asset"*) echo "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" ;;
+            *"keys address"*" payer")
+              if [ "${FAKE_BAD_ADDRESS:-}" = "payer" ]; then
+                echo "not-an-address"
+              else
+                echo "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+              fi ;;
+            *"keys address"*" freelancer")
+              if [ "${FAKE_SAME_IDENTITY:-}" = "1" ]; then
+                echo "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+              elif [ "${FAKE_BAD_ADDRESS:-}" = "freelancer" ]; then
+                echo "not-an-address"
+              else
+                echo "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+              fi ;;
+            *"contract id asset"*)
+              if [ "${FAKE_BAD_ADDRESS:-}" = "token" ]; then
+                echo "not-a-contract"
+              else
+                echo "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+              fi ;;
             *"contract build"*)
-              printf 'fake build output \033[31mred\033[0m\n' >&2
+              printf 'fake build output \033[31mred\033[0m \342\200\256evil\342\201\246\302\205\n' >&2
               mkdir -p target/wasm32v1-none/release
               cp "$FAKE_WASM" target/wasm32v1-none/release/tahappay.wasm
               ;;
             *"contract deploy"*)
               printf '%s' "$*" | sed -n 's/.*--deadline \([0-9]*\).*/\1/p' \
                 > "$FAKE_STELLAR_LOG.deadline"
-              echo "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+              if [ "${FAKE_BAD_ADDRESS:-}" = "deploy" ]; then
+                echo "not-a-contract"
+              else
+                echo "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+              fi
               ;;
             *"get_job"*)
               deadline=$(cat "$FAKE_STELLAR_LOG.deadline")
               if [ "${FAKE_TERMS:-}" = "wrong" ]; then
                 printf '{"payer":"GCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC","freelancer":"GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB","token":"CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","total":"100000000","funded":false,"review_window":"3600","deadline":"%s","fund_by":"%s","milestones":[{"amount":"30000000","state":"Pending"},{"amount":"70000000","state":"Pending"}]}\n' "$deadline" "$deadline"
               elif [ -e "$FAKE_STELLAR_LOG.final" ]; then
-                printf '{"payer":"GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","freelancer":"GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB","token":"CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","total":"100000000","funded":true,"review_window":"3600","deadline":"%s","fund_by":"%s","milestones":[{"amount":"30000000","state":"Released"},{"amount":"70000000","state":"Resolved"}]}\n' "$deadline" "$deadline"
+                if [ "${FAKE_FINAL:-}" = "wrong" ]; then
+                  printf '{"payer":"GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","freelancer":"GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB","token":"CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","total":"100000000","funded":true,"review_window":"3600","deadline":"%s","fund_by":"%s","milestones":[{"amount":"30000000","state":"Released"},{"amount":"70000000","state":"Disputed"}]}\n' "$deadline" "$deadline"
+                else
+                  printf '{"payer":"GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","freelancer":"GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB","token":"CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","total":"100000000","funded":true,"review_window":"3600","deadline":"%s","fund_by":"%s","milestones":[{"amount":"30000000","state":"Released"},{"amount":"70000000","state":"Resolved"}]}\n' "$deadline" "$deadline"
+                fi
               else
                 : > "$FAKE_STELLAR_LOG.final"
                 printf '{"payer":"GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","freelancer":"GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB","token":"CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","total":"100000000","funded":false,"review_window":"3600","deadline":"%s","fund_by":"%s","milestones":[{"amount":"30000000","state":"Pending"},{"amount":"70000000","state":"Pending"}]}\n' "$deadline" "$deadline"
               fi
               ;;
-            *"balance"*) echo '"0"' ;;
+            *"balance"*)
+              if [ "${FAKE_BALANCE:-}" = "nonzero" ]; then
+                echo '"5"'
+              elif [ "${FAKE_BALANCE:-}" = "garbage" ]; then
+                echo 'not-a-number'
+              else
+                echo '"0"'
+              fi ;;
             *) echo ok ;;
           esac
           FAKE
@@ -475,6 +539,19 @@ jobs:
             echo "terminal control characters reached the output" >&2
             exit 1
           fi
+          # The fake build output also carried a bidi override, a
+          # bidi isolate, and a C1 control. The word between them
+          # must survive; the sequences themselves must not.
+          printf '%s\n' "$out" | grep -q 'evil' || {
+            echo "cleaned build output lost its text:" >&2
+            printf '%s\n' "$out" >&2; exit 1
+          }
+          for seq in '\342\200\256' '\342\201\246' '\302\205'; do
+            if printf '%s' "$out" | grep -q "$(printf "$seq")"; then
+              echo "bidi or C1 sequence $seq reached the output" >&2
+              exit 1
+            fi
+          done
           # Every network call must carry the pinned RPC and
           # passphrase, and every invoke an explicit --send, so
           # deleting a flag from any one call fails here. The
@@ -552,6 +629,22 @@ jobs:
           rm -f "$copy_root/repo/.cargo/config"
           : > "$copy_root/repo/.cargo/config.toml"
           expect_shell_refusal "repo .cargo/config.toml" "could redirect the build; refusing"
+          # Loader variables are refused, not cleared, because the
+          # loader already applied them to the shell. They cannot
+          # join the planted list in the main fake run above, which
+          # has to succeed, so each one is planted here instead and
+          # must stop the script before any CLI call. The leak
+          # pattern in the fake covers them too.
+          expect_shell_refusal "LD_PRELOAD" "refusing to run with LD_PRELOAD set" \
+            LD_PRELOAD=/tmp/planted.so
+          expect_shell_refusal "LD_LIBRARY_PATH" "refusing to run with LD_LIBRARY_PATH set" \
+            LD_LIBRARY_PATH=/tmp/planted
+          expect_shell_refusal "LD_AUDIT" "refusing to run with LD_AUDIT set" \
+            LD_AUDIT=/tmp/planted.so
+          expect_shell_refusal "DYLD_INSERT_LIBRARIES" "refusing to run with DYLD_INSERT_LIBRARIES set" \
+            DYLD_INSERT_LIBRARIES=/tmp/planted.dylib
+          expect_shell_refusal "DYLD_LIBRARY_PATH" "refusing to run with DYLD_LIBRARY_PATH set" \
+            DYLD_LIBRARY_PATH=/tmp/planted
           rm -rf "$copy_root"
           # A built wasm that is not the published one must stop
           # the script before deploy, and deployed terms that do
@@ -590,4 +683,52 @@ jobs:
             echo "wrong terms: funding ran despite the terms mismatch" >&2; exit 1
           fi
           echo "wrong terms: refused before funding"
+          # The final checks and the identity and address shape
+          # checks, exercised the same way. A job that did not
+          # settle, or a balance that is not zero, must exit
+          # nonzero and must not print the Done line. The same
+          # identity for both sides, and an answer that is not an
+          # address of the right kind, must stop the script
+          # before deploy. The final-state marker the fake uses
+          # to tell the terms read from the final read is reset
+          # before each run that gets that far.
+          expect_fake_refusal() {
+            label="$1"; pattern="$2"; forbid_deploy="$3"; shift 3
+            rm -f "$log.final"
+            calls_before=$(wc -l < "$log")
+            if out=$(run_fake FAKE_WASM="$fake_dir/tahappay.wasm" "$@"); then
+              echo "$label: expected refusal, run succeeded" >&2; exit 1
+            fi
+            printf '%s\n' "$out" | grep -qF "$pattern" || {
+              echo "$label: expected refusal naming $pattern, got:" >&2
+              printf '%s\n' "$out" >&2; exit 1
+            }
+            if printf '%s\n' "$out" | grep -qF "Done. Contract id:"; then
+              echo "$label: Done line printed despite the refusal" >&2; exit 1
+            fi
+            if [ "$forbid_deploy" = "yes" ]; then
+              tail -n "+$((calls_before + 1))" "$log" > "$fake_dir/delta"
+              if grep -q '^contract deploy ' "$fake_dir/delta"; then
+                echo "$label: deploy ran despite the refusal" >&2; exit 1
+              fi
+            fi
+            echo "$label: refused as expected"
+          }
+          expect_fake_refusal "wrong final states" "final check failed" no \
+            FAKE_FINAL=wrong
+          expect_fake_refusal "nonzero final balance" "contract balance is not zero" no \
+            FAKE_BALANCE=nonzero
+          expect_fake_refusal "garbage final balance" "was not a plain number" no \
+            FAKE_BALANCE=garbage
+          expect_fake_refusal "same identity" "must be different accounts" yes \
+            FAKE_SAME_IDENTITY=1
+          expect_fake_refusal "payer address shape" "payer identity did not return" yes \
+            FAKE_BAD_ADDRESS=payer
+          expect_fake_refusal "freelancer address shape" "freelancer identity did not return" yes \
+            FAKE_BAD_ADDRESS=freelancer
+          expect_fake_refusal "token address shape" "native token lookup did not return" yes \
+            FAKE_BAD_ADDRESS=token
+          expect_fake_refusal "deploy address shape" "deploy did not return a contract id" no \
+            FAKE_BAD_ADDRESS=deploy
+          cp "$fake_dir/tahappay.wasm" target/wasm32v1-none/release/tahappay.wasm
           rm -rf "$fake_dir"

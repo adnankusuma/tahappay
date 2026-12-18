@@ -227,17 +227,24 @@ impl TahapPay {
         let client = token::Client::new(&env, &job.token);
         let contract = env.current_contract_address();
         let before = client.balance(&contract);
-        if before < 0 {
+        let payer_before = client.balance(&job.payer);
+        if before < 0 || payer_before < 0 {
             return Err(Error::BadAmount);
         }
         client.transfer(&job.payer, &contract, &job.total);
         // A fee-on-transfer or rebasing token must not leave the escrow
-        // short of the amount the milestones promise to pay out.
+        // short of the amount the milestones promise to pay out, and a
+        // token that charges its fee on top must not debit the payer
+        // more than the signed total either. Both sides of the move
+        // have to be exact, the same way payouts are checked.
         let received = client
             .balance(&contract)
             .checked_sub(before)
             .ok_or(Error::BadAmount)?;
-        if received != job.total {
+        let debited = payer_before
+            .checked_sub(client.balance(&job.payer))
+            .ok_or(Error::BadAmount)?;
+        if received != job.total || debited != job.total {
             return Err(Error::BadAmount);
         }
         env.events().publish((symbol_short!("funded"),), job.total);

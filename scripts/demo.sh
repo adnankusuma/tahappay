@@ -8,6 +8,19 @@
 # Needs: stellar CLI, and two funded testnet identities named payer
 # and freelancer (see README).
 set -euo pipefail
+# Dynamic loader variables can load code into, or steer library
+# resolution for, every program this script runs. They are refused
+# rather than unset: the loader has already applied them to this
+# shell before the first line ran, so clearing them here would
+# protect the children while leaving the shell itself, and anything
+# it already loaded, under settings nobody chose. Unset them in
+# the calling shell and run the demo again.
+for var in LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT "${!DYLD_@}"; do
+  if [ -n "${!var+x}" ]; then
+    echo "refusing to run with $var set; unset it and try again" >&2
+    exit 1
+  fi
+done
 # A planted CDPATH could send this cd into a different tree that
 # happens to hold a scripts directory, so it does not get a say.
 unset CDPATH
@@ -123,7 +136,7 @@ FREELANCER_IDENTITY="freelancer"
 # match it exactly before anything is deployed, so this script can
 # never put different code on testnet than the page and the README
 # describe.
-EXPECTED_WASM_HASH="fb7ce6cd0b73bd5d2f57f13802e39d6a9cc08f761c0cadbcec8e7a26744666c3"
+EXPECTED_WASM_HASH="0a232b645da036e7503b4e7d3bdecefb3a3fc54c9cf06770337bf1afdad0413c"
 
 sha256() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -147,10 +160,29 @@ fi
 
 # CLI output is not echoed raw. Anything the CLI or the RPC behind
 # it prints could carry terminal control sequences, so control
-# characters other than tab and newline are stripped before
-# printing. Values the script acts on are shape-checked separately.
+# characters other than tab, newline, and carriage return are
+# stripped before printing. That covers the C1 controls and the
+# bidi override and isolate characters, which arrive as multi-byte
+# UTF-8 sequences a byte-wise tr cannot name, so the filtering
+# goes through Python 3, which this script already needs. Bytes
+# that are not valid UTF-8 pass through unchanged. Values the
+# script acts on are shape-checked separately.
 print_clean() {
-  printf '%s' "$1" | tr -d '\000-\010\013\014\016-\037\177'
+  printf '%s' "$1" | python3 -I -c '
+import sys
+data = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
+kept = [
+    c for c in data
+    if c in "\t\n\r"
+    or not (
+        ord(c) < 0x20
+        or 0x7F <= ord(c) <= 0x9F
+        or 0x202A <= ord(c) <= 0x202E
+        or 0x2066 <= ord(c) <= 0x2069
+    )
+]
+sys.stdout.buffer.write("".join(kept).encode("utf-8", "surrogateescape"))
+'
 }
 
 # Run the CLI with a time limit, keep stdout for the caller, and

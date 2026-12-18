@@ -67,6 +67,22 @@ if (!nodeOk) {
     `Node 22.12 to 22.x, or 24 or newer, required; running ${process.versions.node}`,
   );
 }
+// Dynamic loader variables can load code into Node itself, or
+// steer which libraries it loads, before this script starts. The
+// refusal cannot undo that; it stops the demo signing anything
+// under loader settings it did not choose. The DYLD_ family is
+// the macOS spelling of the same steering, so every variable
+// with that prefix is refused, not just the well-known ones.
+for (const name of Object.keys(process.env)) {
+  if (
+    name === "LD_PRELOAD" ||
+    name === "LD_LIBRARY_PATH" ||
+    name === "LD_AUDIT" ||
+    name.startsWith("DYLD_")
+  ) {
+    throw new Error(`refusing to run with ${name} set; unset it and try again`);
+  }
+}
 const RPC_URL = process.env.RPC_URL ?? "https://soroban-testnet.stellar.org";
 const rpcUrl = new URL(RPC_URL);
 const localRpc = ["localhost", "127.0.0.1"].includes(rpcUrl.hostname);
@@ -538,7 +554,7 @@ console.log("WASM hash: ", wasmHashHex);
 // web page. There is no environment override: a variable that can
 // replace the expected hash would let a stale or swapped artifact
 // deploy under a check that looks like it passed.
-const PINNED_WASM_HASH = "fb7ce6cd0b73bd5d2f57f13802e39d6a9cc08f761c0cadbcec8e7a26744666c3";
+const PINNED_WASM_HASH = "0a232b645da036e7503b4e7d3bdecefb3a3fc54c9cf06770337bf1afdad0413c";
 if (PINNED_WASM_HASH !== wasmHashHex) {
   throw new Error(
     `wasm hash ${wasmHashHex} != pinned ${PINNED_WASM_HASH}; rebuild with stellar contract build --locked`,

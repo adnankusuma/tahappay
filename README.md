@@ -80,7 +80,7 @@ and the web page server, and bash for the shell demo. Dependency versions are lo
 cargo test --locked
 ```
 
-Thirty-six tests cover the happy path, the silent-payer claim at the exact
+Thirty-seven tests cover the happy path, the silent-payer claim at the exact
 second the window ends, disputes, delivering a later milestone while
 an earlier one is disputed, mutual cancel of pending milestones,
 split rounding (dust goes to the payer, the two payouts always add
@@ -102,8 +102,10 @@ matches, including a signed set that would slide to a different
 set of the same size,
 funding after the agreed fund-by time, one of two signatures not
 enough for a both-sides call including both sweeps, a payout that a
-fee-skimming token tries to short-change reverting in full, and
-every mutating call failing without the right signature.
+fee-skimming token tries to short-change reverting in full,
+funding that a fee-on-top token tries to overcharge the payer
+for reverting in full, and every mutating call failing without
+the right signature.
 
 ## Run it on testnet
 
@@ -136,7 +138,11 @@ stack. It also refuses with
 can preload code and steer module resolution for the SDK
 dependencies; Node applies them before the script starts, so the
 refusal stops the demo signing under them rather than undoing
-them. Redirects are refused too: the demo's own Horizon and
+them. The dynamic loader variables `LD_PRELOAD`,
+`LD_LIBRARY_PATH`, and `LD_AUDIT`, and every `DYLD_` variable,
+are refused the same way, because they can load code into Node
+itself or steer which libraries it loads before the script
+starts. Redirects are refused too: the demo's own Horizon and
 friendbot requests and its RPC client follow none, so the
 servers it names are the servers that answer. Proxy variables are allowed
 in general: for the https services the demo talks to, a proxy only
@@ -163,7 +169,12 @@ to check the job terms the CLI returns. Generate the identities
 from a normal shell, with no `XDG_CONFIG_HOME` set, so they land
 in `.config/stellar` under your account home directory; that is
 where the script reads them from, by an explicit config directory
-taken from the passwd entry. The script clears its environment
+taken from the passwd entry. It refuses to run with the dynamic
+loader variables `LD_PRELOAD`, `LD_LIBRARY_PATH`, or `LD_AUDIT`
+set, or with any `DYLD_` variable set, rather than clearing
+them: the loader has already applied them to the shell before
+the script starts, so clearing them would only protect the
+programs it runs. The script clears the rest of its environment
 before it does anything else: `CDPATH`, every `STELLAR_`,
 `CARGO_`, `RUST`, and `GIT_` variable by prefix (which covers
 `RUSTFLAGS`, `RUST_LOG`, the rustc wrappers, the cargo and
@@ -189,16 +200,16 @@ published pin.
 
 A run from 18 December 2026, if you would rather inspect than deploy:
 
-- Contract: `CDE2VFJG5JPEQTVHIKPDSRY2FCC3A2NOX4HD4FOYHRQ5LKZX53RHQYYR`
-- Deploy: `52c2fd4fce65887f9e433879e00c1501c0d70f9fd3c69c1a1efcbc5d2192e2db`
-- Fund: `0b747217e3b3064c5489daac8f8cde86c20491e3de194ed49a1a387744e3346c`
-- Submit milestone 1: `cd8e39c6fa6a0ff56667454461ce18039c09161b9e6d79e1ef680b58505b9fbb`
-- Approve milestone 1: `be4b26013956db76527719dbd9ea08ef5e358f54e3065d9c90fda22690980dcd`
-- Submit milestone 2: `8cc462f3294b80c825b2832c230683012bc4e5916a2f3916ba15b4e9b4b6ef2d`
-- Dispute milestone 2: `a079a4da0b50381160ff9c8deba6d74e7e0a34c8a7783a59e7506aaeed3f9507`
-- Resolve 60/40: `9b84f02d619d9e3807ceae8728584375a1bdbd93648af5c0a4b8120e101c43ce`
+- Contract: `CDX754HNTYBY3PUEOV67HN353F5V5SFPC4ESGGDXIPSBEQZRY4KWU7XV`
+- Deploy: `0b2b317e0111afd48825f0871ea6655fa184f14bc5ae87e4d009e7d4222b5de8`
+- Fund: `48d0972aca73f40b82578ef203ffda4337cd5e6ac6dba07b396760fde9f44d8e`
+- Submit milestone 1: `38e90af7899974f196c70418f95eb263dcb406f5ac34be740b3022fa8bb3dd5b`
+- Approve milestone 1: `dd2a89389209872c56e7461bc44ce1f28316e35b5bd31c2781de44b3018e18de`
+- Submit milestone 2: `f3410b9aaa3de5b2c9e085dff487fcc40127c70f191112ed075537d11351af85`
+- Dispute milestone 2: `90ad8b3cdd915f0f9f27960bab1f4167b93842556aeeb84be20cd94604d15ae2`
+- Resolve 60/40: `707d088b44d982c6f4a4e29929c7ea36dda1f087fe53e3eb0ab536a9e5ec88e4`
 
-Contract wasm hash: `fb7ce6cd0b73bd5d2f57f13802e39d6a9cc08f761c0cadbcec8e7a26744666c3`. The web page refuses to
+Contract wasm hash: `0a232b645da036e7503b4e7d3bdecefb3a3fc54c9cf06770337bf1afdad0413c`. The web page refuses to
 render a job whose contract code does not match this hash.
 
 Milestone 1 ended Released, milestone 2 ended Resolved, and the
@@ -254,12 +265,14 @@ python3 -m http.server --directory web 8000
   review window is for.
 - The token is assumed to be a standard Stellar asset, and both
   sides pin its exact contract address before work starts. Funding
-  checks the contract actually received the full amount, and every
-  payout checks the exact amount left the contract and arrived, so
-  a fee-skimming token reverts instead of leaving the escrow short
-  or the freelancer underpaid. A token that lies about its own
-  balances is outside that protection. A classic asset still needs
-  the freelancer to hold a trustline before payouts can land, and
+  checks the contract actually received the full amount and the
+  payer was debited exactly that amount, and every payout checks
+  the exact amount left the contract and arrived, so a
+  fee-skimming token reverts instead of leaving the escrow short,
+  overcharging the payer, or underpaying the freelancer. A
+  token that lies about its own balances is outside that
+  protection. A classic asset still needs the freelancer to
+  hold a trustline before payouts can land, and
   an issuer with clawback or freeze powers keeps those powers over
   escrowed funds, so check who issues the token. The freelancer
   checks the token address and the funded flag before starting.

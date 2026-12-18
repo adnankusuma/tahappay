@@ -17,7 +17,49 @@
   // Every export this page uses has to be there, not just rpc. A
   // bundle that loads halfway would otherwise fail inside a
   // lookup with a message about the connection, and the button
-  // would look ready when it is not.
+  // would look ready when it is not. The shapes are checked as
+  // far as the page relies on them: Account is constructed for
+  // every simulation and handed to TransactionBuilder, which
+  // reads the account id and sequence back off it, and the
+  // archived-storage check builds a LedgerKeyContractData and
+  // serializes the LedgerKey around it. A constructor that
+  // exists but cannot be called, or an instance missing those
+  // methods, is the same half-loaded bundle, so both are probed
+  // here while the button is still disabled.
+  function sdkShapesUsable() {
+    try {
+      if (typeof Account?.prototype?.accountId !== "function" ||
+          typeof Account?.prototype?.sequenceNumber !== "function" ||
+          typeof Account?.prototype?.incrementSequenceNumber !== "function") {
+        return false;
+      }
+      const probeAccount = new Account(
+        "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF", "0");
+      if (probeAccount.accountId() !==
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF" ||
+          probeAccount.sequenceNumber() !== "0" ||
+          typeof probeAccount.incrementSequenceNumber !== "function") {
+        return false;
+      }
+      if (typeof xdr?.LedgerKey?.prototype?.toXdr !== "function") {
+        return false;
+      }
+      const probeKey = xdr.LedgerKey.contractData(
+        new xdr.LedgerKeyContractData({
+          contract: Address.fromString(
+            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
+          ).toScAddress(),
+          key: xdr.ScVal.scvLedgerKeyContractInstance(),
+          durability: xdr.ContractDataDurability.persistent,
+        }),
+      );
+      return typeof probeKey?.toXdr === "function" &&
+        typeof probeKey.toXdr("base64") === "string" &&
+        probeKey.toXdr("base64").length > 0;
+    } catch {
+      return false;
+    }
+  }
   const sdkReady = [rpc, Contract, TransactionBuilder, Networks, BASE_FEE,
     Account, Address, StrKey, xdr, scValToNative]
     .every((value) => value !== undefined && value !== null) &&
@@ -45,9 +87,14 @@
     typeof StrKey?.isValidContract === "function" &&
     typeof xdr?.LedgerKey?.contractData === "function" &&
     typeof xdr?.LedgerKeyContractData === "function" &&
+    typeof xdr?.LedgerKey?.prototype?.toXdr === "function" &&
     typeof xdr?.ScVal?.scvLedgerKeyContractInstance === "function" &&
-    xdr?.ContractDataDurability?.persistent !== undefined &&
-    xdr?.ContractDataDurability?.persistent !== null;
+    // The exact durability this page asks for, name and value. A
+    // look-alike carrying some other value would read a different
+    // storage class than the one the instance entry lives in.
+    xdr?.ContractDataDurability?.persistent?.name === "persistent" &&
+    xdr?.ContractDataDurability?.persistent?.value === 1 &&
+    sdkShapesUsable();
   if (!sdkReady) {
     clearTimeout(window.__tahapPayLoadTimer);
     result.textContent =
@@ -60,7 +107,7 @@
   // The wasm hash of the TahapPay contract this page knows how to
   // read, as published in the README. A look-alike contract that
   // returns a perfect job shape but runs different code is refused.
-  const EXPECTED_WASM_HASH = "fb7ce6cd0b73bd5d2f57f13802e39d6a9cc08f761c0cadbcec8e7a26744666c3";
+  const EXPECTED_WASM_HASH = "0a232b645da036e7503b4e7d3bdecefb3a3fc54c9cf06770337bf1afdad0413c";
   // A well-known unfunded account works as the simulation source; the
   // call is read-only and never submitted.
   const SIM_SOURCE = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
@@ -553,8 +600,11 @@
         .setTimeout(30)
         .build();
       const balanceSim = await server.simulateTransaction(balanceTx);
-      if (seq !== lookupSeq) return;
-      checkLedger(balanceSim.latestLedger, sim.latestLedger);
+      // Restore and error come before the ledger consistency
+      // check, the same order as the first simulation. A reply
+      // carrying a restore preamble may not carry a usable
+      // latestLedger at all, and reading that as a moved ledger
+      // would send the reader retrying an archived job.
       if (rpc.Api.isSimulationRestore(balanceSim)) {
         throw archived();
       }
@@ -563,6 +613,8 @@
           "Refused: the token balance could not be read, so the escrow cannot be checked.",
         );
       }
+      if (seq !== lookupSeq) return;
+      checkLedger(balanceSim.latestLedger, sim.latestLedger);
       const tokenBalance = asAmount(scValToNative(balanceSim.result.retval));
       if (tokenBalance === null || tokenBalance < 0n || tokenBalance > I128_MAX) {
         throw refused(
@@ -588,10 +640,12 @@
         // job is read once more and only a balance still short
         // against unchanged milestone states is refused as short.
         const again = await readJob();
-        if (seq !== lookupSeq) return;
-        checkLedger(again.latestLedger, balanceSim.latestLedger);
+        // Same order as the other simulations: restore and error
+        // before the ledger consistency check.
         if (rpc.Api.isSimulationRestore(again)) throw archived();
         if (rpc.Api.isSimulationError(again)) throw ledgerMoved();
+        if (seq !== lookupSeq) return;
+        checkLedger(again.latestLedger, balanceSim.latestLedger);
         const rechecked = validateJob(scValToNative(again.result.retval), contractId, ledgerTime);
         const sameStates = rechecked && rechecked.funded === checked.funded &&
           rechecked.milestones.length === checked.milestones.length &&

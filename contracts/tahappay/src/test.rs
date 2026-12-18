@@ -742,6 +742,54 @@ fn payout_that_does_not_move_the_exact_amount_reverts() {
     assert_eq!(fee.balance(&freelancer), 500);
 }
 
+#[test]
+fn funding_that_overcharges_the_payer_reverts() {
+    // Mode 2 credits the contract the full total but debits the
+    // payer one unit extra. Checking only what the contract
+    // received would let that funding through at a price the
+    // payer never signed, so the debit side is checked too.
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().with_mut(|ledger| ledger.timestamp = 1_000_000);
+    let payer = Address::generate(&env);
+    let freelancer = Address::generate(&env);
+    let token = env.register(FeeToken, (payer.clone(), 10_000i128));
+    let contract = env.register(
+        TahapPay,
+        (
+            payer.clone(),
+            freelancer.clone(),
+            token.clone(),
+            Vec::from_array(&env, [500i128, 500]),
+            3600u64,
+            1_086_400u64,
+            1_086_400u64,
+        ),
+    );
+    let client = TahapPayClient::new(&env, &contract);
+    let fee = FeeTokenClient::new(&env, &token);
+
+    fee.set_mode(&2);
+    assert_eq!(client.try_fund(), Err(Ok(Error::BadAmount)));
+    assert!(!client.get_job().funded);
+    assert_eq!(fee.balance(&payer), 10_000);
+    assert_eq!(fee.balance(&contract), 0);
+
+    // The short-credit side reverts the same way, and neither
+    // failure wedges the job: an honest transfer still funds it.
+    fee.set_mode(&1);
+    assert_eq!(client.try_fund(), Err(Ok(Error::BadAmount)));
+    assert!(!client.get_job().funded);
+    assert_eq!(fee.balance(&payer), 10_000);
+    assert_eq!(fee.balance(&contract), 0);
+
+    fee.set_mode(&0);
+    client.fund();
+    assert!(client.get_job().funded);
+    assert_eq!(fee.balance(&payer), 9_000);
+    assert_eq!(fee.balance(&contract), 1000);
+}
+
 
 #[test]
 fn cancel_and_sweep_bind_the_signed_amount() {
