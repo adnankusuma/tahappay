@@ -105,7 +105,7 @@
   <div class="lookup">
     <label for="contract-id">Contract id (testnet)</label>
     <div class="row">
-      <input id="contract-id" placeholder="C..." value="CDLGH2G2CFIEVTANOUNSJ7PHKS7P7QNURPM25WZC5TQLQ3STGMTOGSYK" autocomplete="off" spellcheck="false">
+      <input id="contract-id" placeholder="C..." value="CCHFVJPFAT4AOGDV4P2M7N45TAIDNOS7IDTP2RT5I6E5YAJB5V7GSCQL" autocomplete="off" spellcheck="false">
       <button id="lookup-button" type="button">Read job</button>
     </div>
     <div id="result" aria-live="polite"></div>
@@ -128,6 +128,17 @@
   </footer>
 </main>
 
+<script>
+  // If the module below never runs, the SDK import failed. Say so
+  // instead of leaving a dead button.
+  window.__tahapPayLoadTimer = setTimeout(function () {
+    var result = document.getElementById("result");
+    if (result && !window.__tahapPayReady) {
+      result.textContent =
+        "Could not load the Stellar SDK from the CDN, so job lookup is unavailable. Check the connection and reload.";
+    }
+  }, 8000);
+</script>
 <script type="module">
   import {
     rpc,
@@ -145,23 +156,88 @@
   const SIM_SOURCE = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
   const STATE_NAMES = ["Pending", "Submitted", "Disputed", "Released", "Resolved", "Refunded"];
 
+  window.__tahapPayReady = true;
+  clearTimeout(window.__tahapPayLoadTimer);
   const input = document.getElementById("contract-id");
   const button = document.getElementById("lookup-button");
   const result = document.getElementById("result");
 
-  function shortHash(bytes) {
+  // The contract being read is not trusted. A look-alike contract
+  // can return anything from get_job, so the whole shape is checked
+  // against what a real TahapPay job can contain before a single
+  // value is rendered. Anything off is an error, not a job.
+  const ADDRESS_RE = /^[GC][A-Z2-7]{55}$/;
+  const CONTRACT_RE = /^C[A-Z2-7]{55}$/;
+
+  function asAmount(value) {
+    if (typeof value === "bigint") return value;
+    if (typeof value === "number" && Number.isSafeInteger(value)) return BigInt(value);
+    if (typeof value === "string" && /^\d+$/.test(value)) return BigInt(value);
+    return null;
+  }
+
+  function asCount(value) {
+    const amount = asAmount(value);
+    return amount !== null && amount <= BigInt(Number.MAX_SAFE_INTEGER)
+      ? Number(amount)
+      : null;
+  }
+
+  function proofHex(bytes) {
     const list = Array.isArray(bytes) || bytes instanceof Uint8Array
       ? [...bytes]
-      : Object.values(bytes);
+      : null;
+    if (!list || list.length !== 32) return null;
+    if (!list.every((b) => Number.isInteger(b) && b >= 0 && b <= 255)) return null;
     const hex = list.map((b) => b.toString(16).padStart(2, "0")).join("");
-    return /^0+$/.test(hex) ? "\u2014" : hex.slice(0, 16) + "\u2026";
+    return /^0+$/.test(hex) ? "\u2014" : hex;
+  }
+
+  function validateJob(job) {
+    if (!job || typeof job !== "object") return null;
+    if (!ADDRESS_RE.test(String(job.payer))) return null;
+    if (!ADDRESS_RE.test(String(job.freelancer))) return null;
+    if (String(job.payer) === String(job.freelancer)) return null;
+    if (!CONTRACT_RE.test(String(job.token))) return null;
+    if (typeof job.funded !== "boolean") return null;
+    const reviewWindow = asCount(job.review_window);
+    if (reviewWindow === null || reviewWindow < 3600 || reviewWindow > 30 * 24 * 3600) return null;
+    const deadline = asCount(job.deadline);
+    if (deadline === null || deadline <= 0 || deadline > 4102444800) return null;
+    if (!Array.isArray(job.milestones)) return null;
+    if (job.milestones.length < 1 || job.milestones.length > 10) return null;
+    let total = 0n;
+    const milestones = [];
+    for (const m of job.milestones) {
+      if (!m || typeof m !== "object") return null;
+      const amount = asAmount(m.amount);
+      if (amount === null || amount <= 0n) return null;
+      if (!Number.isInteger(m.state) || !STATE_NAMES[m.state]) return null;
+      const proof = proofHex(m.proof_hash);
+      if (proof === null) return null;
+      const submittedAt = asCount(m.submitted_at);
+      if (submittedAt === null || submittedAt < 0) return null;
+      total += amount;
+      milestones.push({ amount, state: STATE_NAMES[m.state], proof, submittedAt });
+    }
+    if (asAmount(job.total) !== total) return null;
+    return {
+      payer: String(job.payer),
+      freelancer: String(job.freelancer),
+      token: String(job.token),
+      total,
+      funded: job.funded,
+      reviewWindow,
+      deadline,
+      milestones,
+    };
   }
 
   // Amounts are shown in the token base units exactly as stored.
   // The page does not guess a symbol or decimal count for the token,
   // and BigInt keeps very large amounts exact.
   function units(value) {
-    return BigInt(value).toLocaleString("en-US") + " base units";
+    return value.toLocaleString("en-US") + " base units";
   }
 
   function el(tag, text, className) {
@@ -171,23 +247,30 @@
     return node;
   }
 
-  function render(job) {
-    if (!job || !Array.isArray(job.milestones)) {
-      throw new Error("that contract did not return a job");
+  function render(rawJob, contractId) {
+    const job = validateJob(rawJob);
+    if (!job) {
+      throw new Error("that contract did not return a valid TahapPay job");
     }
     result.replaceChildren();
     const summary = document.createElement("p");
     summary.append(
-      "Payer ", el("span", String(job.payer), "mono"),
+      "Contract ", el("span", contractId, "mono"),
       document.createElement("br"),
-      "Freelancer ", el("span", String(job.freelancer), "mono"),
+      "Payer ", el("span", job.payer, "mono"),
       document.createElement("br"),
-      "Token ", el("span", String(job.token), "mono"),
+      "Freelancer ", el("span", job.freelancer, "mono"),
+      document.createElement("br"),
+      "Token ", el("span", job.token, "mono"),
       document.createElement("br"),
       "Total " + units(job.total) + " \u00b7 " +
         (job.funded ? "funded" : "not funded yet") +
-        " \u00b7 review window " + (Number(job.review_window) / 3600) + " h" +
-        " \u00b7 deadline " + new Date(Number(job.deadline) * 1000).toLocaleString(),
+        " \u00b7 review window " + (job.reviewWindow / 3600) + " h" +
+        " \u00b7 deadline " + new Date(job.deadline * 1000).toLocaleString(),
+      document.createElement("br"),
+      "This is what the contract reports. Before starting work, check " +
+        "the contract id, the token id, and the funded flag against " +
+        "what was agreed.",
     );
     result.append(summary);
 
@@ -200,17 +283,14 @@
     head.append(headRow);
     const body = document.createElement("tbody");
     job.milestones.forEach((m, i) => {
-      const state = Number.isInteger(m.state) && STATE_NAMES[m.state]
-        ? STATE_NAMES[m.state]
-        : "Unknown";
       const row = document.createElement("tr");
       row.append(
         el("td", String(i + 1)),
         el("td", units(m.amount)),
-        el("td", state, "state " + state.toLowerCase()),
-        el("td", shortHash(m.proof_hash), "mono"),
-        el("td", m.submitted_at > 0
-          ? new Date(Number(m.submitted_at) * 1000).toLocaleString()
+        el("td", m.state, "state " + m.state.toLowerCase()),
+        el("td", m.proof, "mono"),
+        el("td", m.submittedAt > 0
+          ? new Date(m.submittedAt * 1000).toLocaleString()
           : "\u2014"),
       );
       body.append(row);
@@ -248,10 +328,10 @@
         throw new Error(sim.error);
       }
       if (seq !== lookupSeq) return;
-      render(scValToNative(sim.result.retval));
+      render(scValToNative(sim.result.retval), contractId);
     } catch (err) {
       if (seq !== lookupSeq) return;
-      showError("Could not read that job: " + String(err && err.message ? err.message : err));
+      showError(("Could not read that job: " + String(err && err.message ? err.message : err)).slice(0, 300));
     } finally {
       if (seq === lookupSeq) button.disabled = false;
     }

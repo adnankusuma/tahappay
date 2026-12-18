@@ -7,11 +7,19 @@
     "test": "cargo test"
   },
   "keywords": [],
-  "author": "",
+  "author": "Adnan Kusuma Praja",
   "license": "MIT",
   "dependencies": {
-    "@stellar/stellar-sdk": "^17.5.0"
+    "@stellar/stellar-sdk": "17.5.0"
   },
   "private": true,
-  "type": "module"
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/adnankusuma/tahappay.git"
+  },
+  "homepage": "https://github.com/adnankusuma/tahappay",
+  "engines": {
+    "node": ">=22.12.0"
+  }
 }

@@ -34,7 +34,7 @@ import {
 
 const RPC_URL = process.env.RPC_URL ?? "https://soroban-testnet.stellar.org";
 const PASSPHRASE = Networks.TESTNET;
-const server = new rpc.Server(RPC_URL);
+const server = new rpc.Server(RPC_URL, { timeout: 15000 });
 
 const payer = Keypair.random();
 const freelancer = Keypair.random();
@@ -42,6 +42,7 @@ const freelancer = Keypair.random();
 async function fundFromFriendbot(keypair) {
   const res = await fetch(
     `https://friendbot.stellar.org/?addr=${keypair.publicKey()}`,
+    { signal: AbortSignal.timeout(15000) },
   );
   if (!res.ok) throw new Error(`friendbot failed for ${keypair.publicKey()}`);
 }
@@ -63,7 +64,7 @@ function expectedCall(tx) {
   };
 }
 
-function checkAuthEntry(entry, expected) {
+function checkAuthEntry(entry, expected, allowSubInvocations = false) {
   if (!expected) {
     throw new Error("refusing to sign auth entry: no expected call");
   }
@@ -86,7 +87,12 @@ function checkAuthEntry(entry, expected) {
         `expected ${expected.contract}.${expected.method} with the same arguments`,
     );
   }
-  if (invocation.subInvocations.length > 0) {
+  // Address credentials are signed separately and could be
+  // transplanted, so they must authorize the root call and nothing
+  // under it. Source-account credentials ride on the envelope
+  // signature over the exact operation already checked, and the
+  // token transfer inside fund is a legitimate sub-invocation.
+  if (!allowSubInvocations && invocation.subInvocations.length > 0) {
     throw new Error("refusing to sign auth entry with sub-invocations");
   }
 }
@@ -119,9 +125,37 @@ function checkPrepared(tx, prepared) {
   ) {
     throw new Error("refusing to sign: prepared contract call changed");
   }
-  const maxFee = 1_000_000_000n; // 100 XLM cap; wasm upload alone runs about 14 XLM
+  // Fee caps per operation kind. The wasm upload legitimately runs
+  // about 14 XLM; a plain contract call has no business costing
+  // anywhere near that, and the declared-resources part of the
+  // resource fee is not refundable, so the cap is what bounds a
+  // hostile RPC burning the throwaway account as fees.
+  const funcType = before.type === "invokeHostFunction" ? before.func.type : "";
+  const maxFee =
+    funcType === "hostFunctionTypeUploadContractWasm"
+      ? 1_000_000_000n // 100 XLM
+      : funcType === "hostFunctionTypeCreateContract" ||
+          funcType === "hostFunctionTypeCreateContractV2"
+        ? 500_000_000n // 50 XLM, deployment rents storage up front
+        : 100_000_000n; // 10 XLM for ordinary calls
   if (BigInt(prepared.fee) > maxFee) {
     throw new Error(`refusing to sign: prepared fee ${prepared.fee} over cap`);
+  }
+  const sorobanData = prepared.sorobanData ?? prepared._sorobanData;
+  if (sorobanData) {
+    const resources = sorobanData.resources();
+    const footprint = resources.footprint();
+    const footprintSize =
+      footprint.readOnly().length + footprint.readWrite().length;
+    if (
+      resources.instructions() > 400_000_000 ||
+      resources.readBytes() > 1_000_000 ||
+      resources.writeBytes() > 1_000_000 ||
+      footprintSize > 64 ||
+      sorobanData.archivedFootprintIndexes().length > 64
+    ) {
+      throw new Error("refusing to sign: prepared resources over ceiling");
+    }
   }
   const beforeMax = tx.timeBounds?.maxTime ?? "0";
   const afterMax = prepared.timeBounds?.maxTime ?? "0";
@@ -137,31 +171,83 @@ async function send(tx, signers) {
   // Sign any authorization entries that belong to our extra signers.
   // The source account's own invocation needs no separate entry.
   const latest = await server.getLatestLedger();
+  // The auth expiry is signed, so the ledger it is counted from gets
+  // checked too: sequence must match the header the RPC sent, and
+  // the header close time must be fresh. An inflated sequence would
+  // otherwise produce a long-lived authorization the RPC could
+  // transplant into a later transaction with the same call.
+  const header = latest.headerXdr;
+  const headerSeq =
+    header && typeof header.ledgerSeq === "function"
+      ? header.ledgerSeq()
+      : header?.ledgerSeq;
+  if (header && headerSeq !== latest.sequence) {
+    throw new Error("refusing to sign: latest ledger sequence mismatch");
+  }
+  if (header) {
+    const scpValue =
+      typeof header.scpValue === "function" ? header.scpValue() : header.scpValue;
+    const rawCloseTime = latest.closeTime ?? scpValue?.closeTime;
+    const closeTime = Number(
+      typeof rawCloseTime === "function" ? rawCloseTime() : rawCloseTime,
+    );
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    if (closeTime < nowSeconds - 300 || closeTime > nowSeconds + 60) {
+      throw new Error("refusing to sign: latest ledger is not fresh");
+    }
+  }
   for (const op of prepared.operations) {
     if (!op.auth) continue;
+    if (op.auth.length > signers.length) {
+      throw new Error("refusing to sign: too many auth entries");
+    }
+    const seen = new Set();
     for (let i = 0; i < op.auth.length; i++) {
       const entry = op.auth[i];
-      const { address } = inspectAuthEntry(entry);
-      if (!address) continue;
-      const signer = signers.find((kp) => kp.publicKey() === address);
-      if (signer) {
-        checkAuthEntry(entry, expected);
-        op.auth[i] = await authorizeEntry(
-          entry,
-          signer,
-          latest.sequence + 100,
-          PASSPHRASE,
-        );
+      const { address, credentialType } = inspectAuthEntry(entry);
+      if (credentialType === "addressWithDelegates") {
+        throw new Error("refusing to sign: delegate credentials");
       }
+      if (!address) {
+        // Source-account entry: nothing to sign separately, but its
+        // root invocation still has to be the call we asked for.
+        if (expected) checkAuthEntry(entry, expected, true);
+        continue;
+      }
+      if (seen.has(address)) {
+        throw new Error("refusing to sign: duplicate auth entry");
+      }
+      seen.add(address);
+      const signer = signers.find((kp) => kp.publicKey() === address);
+      if (!signer) {
+        throw new Error(`refusing to sign: auth entry for unknown ${address}`);
+      }
+      checkAuthEntry(entry, expected);
+      op.auth[i] = await authorizeEntry(
+        entry,
+        signer,
+        latest.sequence + 100,
+        PASSPHRASE,
+      );
     }
   }
   // Only the source account signs the envelope. Extra parties sign
   // their authorization entries above; an extra envelope signature
   // is rejected as tx_bad_auth_extra.
   prepared.sign(signers[0]);
+  // The hash is computable locally. Whatever the RPC reports back
+  // has to match it, so a hostile RPC cannot hand back the hash of
+  // some unrelated successful transaction as proof this one landed.
+  const expectedHash = Buffer.from(prepared.hash()).toString("hex");
   const sent = await server.sendTransaction(prepared);
   if (sent.status === "ERROR") {
     throw new Error(`send failed: ${JSON.stringify(sent.errorResult)}`);
+  }
+  if (sent.status === "TRY_AGAIN_LATER") {
+    throw new Error("send not accepted yet: TRY_AGAIN_LATER, run the demo again");
+  }
+  if (sent.hash !== expectedHash) {
+    throw new Error(`refusing to believe send result: hash ${sent.hash} != ${expectedHash}`);
   }
   let result = await server.getTransaction(sent.hash);
   for (let attempt = 0; result.status === "NOT_FOUND"; attempt++) {
@@ -173,6 +259,18 @@ async function send(tx, signers) {
   }
   if (result.status !== "SUCCESS") {
     throw new Error(`transaction ${sent.hash} failed: ${result.status}`);
+  }
+  if (result.txHash && result.txHash !== expectedHash) {
+    throw new Error("refusing to believe result: txHash mismatch");
+  }
+  if (result.envelopeXdr) {
+    const envelope =
+      typeof result.envelopeXdr === "string"
+        ? result.envelopeXdr
+        : result.envelopeXdr.toXdr("base64");
+    if (envelope !== prepared.toEnvelope().toXdr("base64")) {
+      throw new Error("refusing to believe result: envelope mismatch");
+    }
   }
   return { hash: sent.hash, result };
 }
@@ -196,16 +294,23 @@ async function invoke(contractId, source, signers, method, ...args) {
   return result.returnValue ? scValToNative(result.returnValue) : null;
 }
 
+// Read the wasm first: a missing or stale artifact should fail here,
+// before any account is created, and the hash printed is the hash of
+// the exact bytes that get uploaded.
+const wasm = readFileSync(
+  new URL("../target/wasm32v1-none/release/tahappay.wasm", import.meta.url),
+);
+console.log("WASM hash: ", Buffer.from(hash(wasm)).toString("hex"));
+
 console.log("Payer:     ", payer.publicKey());
 console.log("Freelancer:", freelancer.publicKey());
 await fundFromFriendbot(payer);
 await fundFromFriendbot(freelancer);
-console.log("Both accounts funded from friendbot.");
+await server.getAccount(payer.publicKey());
+await server.getAccount(freelancer.publicKey());
+console.log("Both accounts funded from friendbot and visible on testnet.");
 
 // Upload the contract code.
-const wasm = readFileSync(
-  new URL("../target/wasm32v1-none/release/tahappay.wasm", import.meta.url),
-);
 const uploadTx = await buildTx(
   payer,
   Operation.uploadContractWasm({ wasm }),
@@ -295,6 +400,21 @@ await invoke(
 );
 
 const job = await invoke(contractId, payer, [payer], "get_job");
+const states = job.milestones.map((m) => Number(m.state));
+if (states[0] !== 3 || states[1] !== 4) {
+  throw new Error(`unexpected final milestone states: ${states.join(",")}`);
+}
+const contractBalance = await invoke(
+  nativeToken.toString(),
+  payer,
+  [payer],
+  "balance",
+  new Address(contractId).toScVal(),
+);
+if (BigInt(contractBalance) !== 0n) {
+  throw new Error(`contract balance not zero at the end: ${contractBalance}`);
+}
+console.log("\nMilestone 1 Released, milestone 2 Resolved, contract balance zero.");
 console.log("\nFinal job state:");
 console.log(JSON.stringify(job, (_, v) => (typeof v === "bigint" ? v.toString() : v), 2));
 console.log(

@@ -13,20 +13,28 @@ cd "$(dirname "$0")/.."
 # Testnet only, hardcoded. This script spends from local identities,
 # so it must never be pointed at mainnet by an environment variable.
 NETWORK="testnet"
-PAYER_IDENTITY="${PAYER_IDENTITY:-payer}"
-FREELANCER_IDENTITY="${FREELANCER_IDENTITY:-freelancer}"
+# Identity names are hardcoded like the network. An environment
+# override could point the demo at a different local identity, or at
+# a raw secret key that would land in the process list.
+PAYER_IDENTITY="payer"
+FREELANCER_IDENTITY="freelancer"
 
 PAYER=$(stellar keys address "$PAYER_IDENTITY")
 FREELANCER=$(stellar keys address "$FREELANCER_IDENTITY")
 # The native XLM token contract on this network.
 TOKEN=$(stellar contract id asset --asset native --network "$NETWORK")
 
+if [ "$PAYER" = "$FREELANCER" ]; then
+  echo "payer and freelancer identities must be different accounts" >&2
+  exit 1
+fi
+
 echo "Payer:      $PAYER"
 echo "Freelancer: $FREELANCER"
 echo "Token:      $TOKEN"
 
 echo "Building..."
-stellar contract build
+stellar contract build --locked
 
 WASM=target/wasm32v1-none/release/tahappay.wasm
 # Two milestones: 3 XLM and 7 XLM, in stroops. Review window one hour,
@@ -53,6 +61,7 @@ invoke() {
     --id "$CONTRACT" \
     --source "$source" \
     --network "$NETWORK" \
+    --resource-fee 100000000 \
     -- "$@"
 }
 
@@ -60,8 +69,15 @@ echo "Funding 10 XLM..."
 invoke "$PAYER_IDENTITY" fund
 
 # In a real job this is the SHA-256 of the delivered file or commit.
-PROOF1=$(printf 'milestone one delivery' | sha256sum | cut -d' ' -f1)
-PROOF2=$(printf 'milestone two delivery' | sha256sum | cut -d' ' -f1)
+sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | cut -d' ' -f1
+  else
+    shasum -a 256 | cut -d' ' -f1
+  fi
+}
+PROOF1=$(printf 'milestone one delivery' | sha256)
+PROOF2=$(printf 'milestone two delivery' | sha256)
 
 echo "Freelancer submits milestone 1 (proof $PROOF1)..."
 invoke "$FREELANCER_IDENTITY" submit_proof --index 0 --proof_hash "$PROOF1"
@@ -85,10 +101,15 @@ stellar contract invoke \
   --source "$PAYER_IDENTITY" \
   --sign-with-key "$FREELANCER_IDENTITY" \
   --network "$NETWORK" \
+  --resource-fee 100000000 \
   -- resolve --index 1 --freelancer_bps 6000
 
 echo "Final job state:"
-invoke "$PAYER_IDENTITY" get_job
+FINAL=$(invoke "$PAYER_IDENTITY" get_job)
+echo "$FINAL"
+# Do not print Done on a job that did not actually settle.
+echo "$FINAL" | grep -q Released
+echo "$FINAL" | grep -q Resolved
 
 echo
 echo "Done. Contract id: $CONTRACT"

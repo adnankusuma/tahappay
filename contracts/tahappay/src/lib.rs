@@ -19,7 +19,7 @@
 
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, symbol_short, token, Address, BytesN,
-    Env, Vec,
+    Env, Executable, Vec,
 };
 
 const MAX_MILESTONES: u32 = 10;
@@ -108,6 +108,11 @@ impl TahapPay {
         review_window: u64,
         deadline: u64,
     ) -> Result<(), Error> {
+        // The payer signs the terms at deployment, so nobody can create
+        // a job that names someone else as the payer. The freelancer
+        // still checks the token address and the funded flag before
+        // starting work; submitting proof is their consent.
+        payer.require_auth();
         if payer == freelancer {
             return Err(Error::SameParty);
         }
@@ -135,6 +140,16 @@ impl TahapPay {
         let now = env.ledger().timestamp();
         if deadline <= now || deadline > now.saturating_add(MAX_JOB_DURATION) {
             return Err(Error::BadDeadline);
+        }
+
+        // The token must be a contract that already exists. An account
+        // address or a contract id with nothing deployed can never pay
+        // out, and accepting it would only create a useless job that
+        // looks real. This cannot prove the token is the asset the two
+        // sides agreed on; they still pin the exact address.
+        match token.executable() {
+            Some(Executable::Wasm(_)) | Some(Executable::StellarAsset) => {}
+            _ => return Err(Error::DegenerateAddress),
         }
 
         let mut total: i128 = 0;
@@ -165,9 +180,18 @@ impl TahapPay {
         env.storage().instance().set(&DataKey::Job, &job);
         // Same TTL bump as every later save, so a job left unfunded
         // for a while does not archive sooner than the README says.
-        env.storage().instance().extend_ttl(200_000, 500_000);
-        env.events()
-            .publish((symbol_short!("created"),), job.total);
+        env.storage().instance().extend_ttl(450_000, 500_000);
+        env.events().publish(
+            (symbol_short!("created"),),
+            (
+                job.payer.clone(),
+                job.freelancer.clone(),
+                job.token.clone(),
+                amounts,
+                job.review_window,
+                job.deadline,
+            ),
+        );
         Ok(())
     }
 
@@ -188,6 +212,9 @@ impl TahapPay {
         let client = token::Client::new(&env, &job.token);
         let contract = env.current_contract_address();
         let before = client.balance(&contract);
+        if before < 0 {
+            return Err(Error::BadAmount);
+        }
         client.transfer(&job.payer, &contract, &job.total);
         // A fee-on-transfer or rebasing token must not leave the escrow
         // short of the amount the milestones promise to pay out.
@@ -230,11 +257,15 @@ impl TahapPay {
         if milestone.state != MilestoneState::Pending {
             return Err(Error::WrongState);
         }
+        // Delivery order is enforced, settlement is not: an earlier
+        // milestone that is already submitted or disputed does not
+        // block delivering the next one. Otherwise a silent or
+        // disputing payer could run the clock out on later milestones
+        // the freelancer was ready to deliver before the deadline.
+        // The trade-off is that the payer may face several review
+        // windows at the same time.
         for earlier in job.milestones.iter().take(index as usize) {
-            if earlier.state == MilestoneState::Pending
-                || earlier.state == MilestoneState::Submitted
-                || earlier.state == MilestoneState::Disputed
-            {
+            if earlier.state == MilestoneState::Pending {
                 return Err(Error::OutOfOrder);
             }
         }
@@ -261,9 +292,11 @@ impl TahapPay {
         let amount = milestone.amount;
         job.milestones.set(index, milestone);
         Self::save(&env, &job);
-        Self::pay(&env, &job, &job.freelancer.clone(), amount);
-        env.events()
-            .publish((symbol_short!("released"), index), amount);
+        Self::pay(&env, &job, &job.freelancer.clone(), amount)?;
+        env.events().publish(
+            (symbol_short!("released"), index),
+            (amount, symbol_short!("approve")),
+        );
         Ok(())
     }
 
@@ -287,9 +320,11 @@ impl TahapPay {
         let amount = milestone.amount;
         job.milestones.set(index, milestone);
         Self::save(&env, &job);
-        Self::pay(&env, &job, &job.freelancer.clone(), amount);
-        env.events()
-            .publish((symbol_short!("released"), index), amount);
+        Self::pay(&env, &job, &job.freelancer.clone(), amount)?;
+        env.events().publish(
+            (symbol_short!("released"), index),
+            (amount, symbol_short!("claim")),
+        );
         Ok(())
     }
 
@@ -343,14 +378,14 @@ impl TahapPay {
         Self::save(&env, &job);
 
         if freelancer_share > 0 {
-            Self::pay(&env, &job, &job.freelancer.clone(), freelancer_share);
+            Self::pay(&env, &job, &job.freelancer.clone(), freelancer_share)?;
         }
         if payer_share > 0 {
-            Self::pay(&env, &job, &job.payer.clone(), payer_share);
+            Self::pay(&env, &job, &job.payer.clone(), payer_share)?;
         }
         env.events().publish(
             (symbol_short!("resolved"), index),
-            (freelancer_share, payer_share),
+            (freelancer_bps, freelancer_share, payer_share),
         );
         Ok(())
     }
@@ -369,30 +404,75 @@ impl TahapPay {
         }
 
         let mut refund: i128 = 0;
+        let mut refunded = Vec::new(&env);
         for index in 0..job.milestones.len() {
             let mut milestone = job.milestones.get_unchecked(index);
             if milestone.state == MilestoneState::Pending {
                 milestone.state = MilestoneState::Refunded;
                 refund = refund.checked_add(milestone.amount).ok_or(Error::BadAmount)?;
                 job.milestones.set(index, milestone);
+                refunded.push_back(index);
             }
         }
         if refund == 0 {
             return Err(Error::WrongState);
         }
         Self::save(&env, &job);
-        Self::pay(&env, &job, &job.payer.clone(), refund);
-        env.events().publish((symbol_short!("refunded"),), refund);
+        Self::pay(&env, &job, &job.payer.clone(), refund)?;
+        env.events()
+            .publish((symbol_short!("refunded"),), (refund, refunded));
+        Ok(refund)
+    }
+
+    /// Both sides agree to call the job off before the deadline.
+    /// Every milestone that was never submitted is refunded to the
+    /// payer. Submitted or disputed milestones are untouched and keep
+    /// their normal paths. Neither side can do this alone, so the
+    /// payer cannot pull the escrow out from under work in progress
+    /// and the freelancer cannot force an early refund.
+    pub fn cancel_pending(env: Env) -> Result<i128, Error> {
+        let mut job = Self::load(&env);
+        if !job.funded {
+            return Err(Error::NotFunded);
+        }
+        job.payer.require_auth();
+        job.freelancer.require_auth();
+
+        let mut refund: i128 = 0;
+        let mut refunded = Vec::new(&env);
+        for index in 0..job.milestones.len() {
+            let mut milestone = job.milestones.get_unchecked(index);
+            if milestone.state == MilestoneState::Pending {
+                milestone.state = MilestoneState::Refunded;
+                refund = refund.checked_add(milestone.amount).ok_or(Error::BadAmount)?;
+                job.milestones.set(index, milestone);
+                refunded.push_back(index);
+            }
+        }
+        if refund == 0 {
+            return Err(Error::WrongState);
+        }
+        Self::save(&env, &job);
+        Self::pay(&env, &job, &job.payer.clone(), refund)?;
+        env.events()
+            .publish((symbol_short!("cancelled"),), (refund, refunded));
         Ok(refund)
     }
 
     /// Tokens sent to this contract by mistake are not part of the job.
-    /// The payer can take back anything above what the open milestones
-    /// still owe, so an accidental transfer is not locked forever and
-    /// escrowed milestone money can never be touched by this call.
-    pub fn sweep_excess(env: Env) -> Result<i128, Error> {
+    /// Anything above what the open milestones still owe can be sent
+    /// to an agreed recipient, so an accidental transfer is not locked
+    /// forever and escrowed milestone money can never be touched by
+    /// this call. Both sides sign, and the recipient is part of what
+    /// they sign: the contract cannot tell who sent stray tokens, so
+    /// neither side gets to pocket them alone.
+    pub fn sweep_excess(env: Env, to: Address) -> Result<i128, Error> {
         let job = Self::load(&env);
+        if to == env.current_contract_address() || to == job.token {
+            return Err(Error::DegenerateAddress);
+        }
         job.payer.require_auth();
+        job.freelancer.require_auth();
         let mut owed: i128 = 0;
         if job.funded {
             for milestone in job.milestones.iter() {
@@ -413,8 +493,9 @@ impl TahapPay {
             return Err(Error::WrongState);
         }
         Self::save(&env, &job);
-        Self::pay(&env, &job, &job.payer.clone(), excess);
-        env.events().publish((symbol_short!("swept"),), excess);
+        Self::pay(&env, &job, &to, excess)?;
+        env.events()
+            .publish((symbol_short!("swept"),), (excess, to));
         Ok(excess)
     }
 
@@ -433,21 +514,45 @@ impl TahapPay {
 
     fn save(env: &Env, job: &Job) {
         env.storage().instance().set(&DataKey::Job, job);
-        // Keep the instance alive while money is still inside, about
-        // a month at a time. Longer bumps rent the contract code for
-        // months up front and make deployment needlessly expensive.
+        // Top the instance up to 500,000 ledgers, roughly a month,
+        // whenever a change finds it below 450,000. The high
+        // threshold means the month is measured from the last change,
+        // not from whenever the balance last crossed a low line.
         env.storage()
             .instance()
-            .extend_ttl(200_000, 500_000);
+            .extend_ttl(450_000, 500_000);
     }
 
     fn milestone(job: &Job, index: u32) -> Result<Milestone, Error> {
         job.milestones.get(index).ok_or(Error::BadIndex)
     }
 
-    fn pay(env: &Env, job: &Job, to: &Address, amount: i128) {
+    fn pay(env: &Env, job: &Job, to: &Address, amount: i128) -> Result<(), Error> {
         let client = token::Client::new(env, &job.token);
-        client.transfer(&env.current_contract_address(), to, &amount);
+        let contract = env.current_contract_address();
+        let contract_before = client.balance(&contract);
+        let recipient_before = client.balance(to);
+        if contract_before < 0 || recipient_before < 0 {
+            return Err(Error::BadAmount);
+        }
+        client.transfer(&contract, to, &amount);
+        // A token that skims a fee on the way out, or debits the
+        // contract more than the milestone amount, must not leave a
+        // milestone marked paid while the money says otherwise. Any
+        // mismatch reverts the whole call, state included. A token
+        // that lies about balance() is outside this check and stays
+        // part of the standard-token assumption.
+        let debited = contract_before
+            .checked_sub(client.balance(&contract))
+            .ok_or(Error::BadAmount)?;
+        let credited = client
+            .balance(to)
+            .checked_sub(recipient_before)
+            .ok_or(Error::BadAmount)?;
+        if debited != amount || credited != amount {
+            return Err(Error::BadAmount);
+        }
+        Ok(())
     }
 }
 

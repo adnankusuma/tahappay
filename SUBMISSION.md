@@ -24,37 +24,43 @@ milestone without them. Silence means yes, enforced by the contract
 instead of by a support ticket.
 
 Milestones that are never submitted go back to the payer after the job
-deadline, so the payer is not locked in forever either. Every step
-emits an event, so the history of a job can be rebuilt from the ledger
-with no server and no indexer.
+deadline, or earlier when both sides sign a mutual cancel, so the
+payer is not locked in forever either. A dispute on one milestone
+does not block delivering the next one before the deadline. Every
+state change emits an event with the terms or the reason, so the
+history of a job can be audited from the ledger with no server and
+no indexer.
 
 ## It runs
 
 Testnet contract:
-CDLGH2G2CFIEVTANOUNSJ7PHKS7P7QNURPM25WZC5TQLQ3STGMTOGSYK
+CCHFVJPFAT4AOGDV4P2M7N45TAIDNOS7IDTP2RT5I6E5YAJB5V7GSCQL
 
 That job funded 10 XLM across two milestones. The first was submitted
 and approved. The second was submitted, disputed, and settled 60/40
 with both signatures. All seven transaction hashes are in the README,
 and the contract balance ended at zero.
 
-To run it yourself: stellar contract build, npm ci, then node
+To run it yourself: stellar contract build --locked, npm ci, then node
 scripts/demo.mjs. The demo makes its own testnet accounts, so there is
 nothing to set up first. There is also a single static page in web/
 that reads any job straight from Soroban RPC.
 
 ## Testing
 
-Nineteen contract tests, all passing. They cover the happy path, the
+Twenty-five contract tests, all passing. They cover the happy path, the
 silent-payer claim at the exact second the window ends, a dispute
-freezing both sides out, split rounding where the dust goes to the
-payer and the payouts always add up, reclaiming unsubmitted
-milestones, submitted work surviving the deadline, out-of-order
-submissions, double funding, double release, constructor
-validation including degenerate addresses, late submission, a zero
+freezing both sides out, delivering a later milestone while an
+earlier one is disputed, mutual cancel, split rounding where the
+dust goes to the payer and the payouts always add up, reclaiming
+unsubmitted milestones, submitted work surviving the deadline,
+out-of-order submissions, double funding, double release,
+constructor validation including degenerate addresses, the payer
+signature and a token that does not exist, late submission, a zero
 proof hash, the same proof being rejected for a second milestone,
-stray tokens being swept without touching escrow, and calls failing
-without the right signature.
+stray tokens being swept to an agreed recipient without touching
+escrow, a fee-skimming token payout reverting in full, and calls
+failing without the right signature.
 
 ## What is not done
 

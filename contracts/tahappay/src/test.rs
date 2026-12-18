@@ -409,7 +409,15 @@ fn calls_without_the_right_signature_fail() {
     assert!(client.try_resolve(&0, &5000).is_err());
     assert!(client.try_reclaim_unsubmitted().is_err());
     assert!(client.try_submit_proof(&0, &hash(&setup.env, 25)).is_err());
+    assert!(client.try_sweep_excess(&setup.payer.clone()).is_err());
+    assert!(client.try_cancel_pending().is_err());
     assert_eq!(balance(&setup, &setup.contract), 500);
+
+    // Funding without the payer signature fails too.
+    let setup2 = crate::test::setup(&[500], 3600, 86_400);
+    setup2.env.mock_auths(&[]);
+    assert!(crate::test::client(&setup2).try_fund().is_err());
+    assert_eq!(balance(&setup2, &setup2.contract), 0);
 }
 
 
@@ -474,18 +482,242 @@ fn stray_tokens_can_be_swept_but_escrow_cannot() {
     // Tokens that arrive before funding are not part of the job.
     mint.mint(&setup.contract, &250);
     let payer_before = balance(&setup, &setup.payer);
-    assert_eq!(client.sweep_excess(), 250);
+    assert_eq!(client.sweep_excess(&setup.payer.clone()), 250);
     assert_eq!(balance(&setup, &setup.payer), payer_before + 250);
 
     client.fund();
     // Nothing above the open milestones, so nothing to sweep.
-    assert_eq!(client.try_sweep_excess(), Err(Ok(Error::WrongState)));
+    assert_eq!(client.try_sweep_excess(&setup.payer.clone()), Err(Ok(Error::WrongState)));
 
     mint.mint(&setup.contract, &100);
     client.submit_proof(&0, &hash(&setup.env, 33));
-    assert_eq!(client.sweep_excess(), 100);
+    assert_eq!(client.sweep_excess(&setup.payer.clone()), 100);
     // Milestone money is untouched by the sweep.
     assert_eq!(balance(&setup, &setup.contract), 1000);
     client.approve(&0);
     assert_eq!(balance(&setup, &setup.freelancer), 300);
+}
+
+
+#[test]
+fn later_milestone_can_be_delivered_while_earlier_is_disputed() {
+    // Review window far longer than the time to the deadline. The
+    // payer disputes milestone one; that must not stop the freelancer
+    // delivering milestone two before the deadline, and reclaim after
+    // the deadline must not take the delivered milestone.
+    let setup = setup(&[500, 500], 30 * 24 * 3600, 7 * 24 * 3600);
+    let client = client(&setup);
+    client.fund();
+    client.submit_proof(&0, &hash(&setup.env, 41));
+    client.dispute(&0);
+    client.submit_proof(&1, &hash(&setup.env, 42));
+
+    advance(&setup.env, 7 * 24 * 3600);
+    assert_eq!(
+        client.try_reclaim_unsubmitted(),
+        Err(Ok(Error::WrongState))
+    );
+    client.resolve(&0, &10_000);
+    advance(&setup.env, 30 * 24 * 3600);
+    client.claim_after_window(&1);
+    assert_eq!(balance(&setup, &setup.freelancer), 1000);
+    assert_eq!(balance(&setup, &setup.contract), 0);
+}
+
+#[test]
+fn both_sides_can_cancel_pending_milestones_early() {
+    let setup = setup(&[300, 700], 3600, 86_400);
+    let client = client(&setup);
+    client.fund();
+    client.submit_proof(&0, &hash(&setup.env, 43));
+
+    // Only the pending milestone comes back; the submitted one keeps
+    // its normal path.
+    let payer_before = balance(&setup, &setup.payer);
+    assert_eq!(client.cancel_pending(), 700);
+    assert_eq!(balance(&setup, &setup.payer), payer_before + 700);
+    assert_eq!(
+        client.try_submit_proof(&1, &hash(&setup.env, 44)),
+        Err(Ok(Error::WrongState))
+    );
+    client.approve(&0);
+    assert_eq!(balance(&setup, &setup.freelancer), 300);
+    assert_eq!(balance(&setup, &setup.contract), 0);
+    assert_eq!(client.try_cancel_pending(), Err(Ok(Error::WrongState)));
+}
+
+#[test]
+fn resolve_at_the_split_extremes() {
+    for bps in [0u32, 10_000] {
+        let setup = setup(&[500], 3600, 86_400);
+        let client = client(&setup);
+        client.fund();
+        client.submit_proof(&0, &hash(&setup.env, 45));
+        client.dispute(&0);
+        let payer_before = balance(&setup, &setup.payer);
+        client.resolve(&0, &bps);
+        if bps == 0 {
+            assert_eq!(balance(&setup, &setup.freelancer), 0);
+            assert_eq!(balance(&setup, &setup.payer), payer_before + 500);
+        } else {
+            assert_eq!(balance(&setup, &setup.freelancer), 500);
+            assert_eq!(balance(&setup, &setup.payer), payer_before);
+        }
+        assert_eq!(balance(&setup, &setup.contract), 0);
+    }
+}
+
+#[test]
+fn reclaim_leaves_submitted_milestones_alone() {
+    let setup = setup(&[300, 700], 3600, 7200);
+    let client = client(&setup);
+    client.fund();
+    client.submit_proof(&0, &hash(&setup.env, 46));
+    advance(&setup.env, 7200);
+    assert_eq!(client.reclaim_unsubmitted(), 700);
+    client.claim_after_window(&0);
+    assert_eq!(balance(&setup, &setup.freelancer), 300);
+    assert_eq!(balance(&setup, &setup.contract), 0);
+}
+
+#[test]
+fn constructor_needs_payer_signature_and_a_real_token() {
+    extern crate std;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    // No mocked auth: naming a payer who did not sign must fail.
+    let env = Env::default();
+    env.ledger().with_mut(|ledger| ledger.timestamp = 1_000_000);
+    let payer = Address::generate(&env);
+    let freelancer = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = env
+        .register_stellar_asset_contract_v2(token_admin)
+        .address();
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        env.register(
+            TahapPay,
+            (
+                payer.clone(),
+                freelancer.clone(),
+                token.clone(),
+                Vec::from_array(&env, [100]),
+                3600u64,
+                2_000_000u64,
+            ),
+        )
+    }));
+    assert!(result.is_err());
+
+    // A token address with no contract deployed behind it is rejected
+    // even when the payer does sign.
+    let env2 = Env::default();
+    env2.mock_all_auths();
+    env2.ledger().with_mut(|ledger| ledger.timestamp = 1_000_000);
+    let payer2 = Address::generate(&env2);
+    let freelancer2 = Address::generate(&env2);
+    let ghost_token = Address::generate(&env2);
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        env2.register(
+            TahapPay,
+            (
+                payer2,
+                freelancer2,
+                ghost_token,
+                Vec::from_array(&env2, [100]),
+                3600u64,
+                2_000_000u64,
+            ),
+        )
+    }));
+    assert!(result.is_err());
+}
+
+// A token that can be switched into skimming payouts after funding:
+// mode 1 credits the recipient one unit short, mode 2 debits the
+// sender one unit extra. Funding happens in mode 0 so it passes the
+// funding check; the payout check is what has to catch these.
+#[contract]
+pub struct FeeToken;
+
+#[contracttype]
+enum FeeKey {
+    Balance(Address),
+    Mode,
+}
+
+#[contractimpl]
+impl FeeToken {
+    pub fn __constructor(env: Env, holder: Address, amount: i128) {
+        env.storage()
+            .instance()
+            .set(&FeeKey::Balance(holder), &amount);
+        env.storage().instance().set(&FeeKey::Mode, &0u32);
+    }
+
+    pub fn set_mode(env: Env, mode: u32) {
+        env.storage().instance().set(&FeeKey::Mode, &mode);
+    }
+
+    pub fn balance(env: Env, id: Address) -> i128 {
+        env.storage()
+            .instance()
+            .get(&FeeKey::Balance(id))
+            .unwrap_or(0)
+    }
+
+    pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
+        from.require_auth();
+        let mode: u32 = env.storage().instance().get(&FeeKey::Mode).unwrap_or(0);
+        let debit = if mode == 2 { amount + 1 } else { amount };
+        let credit = if mode == 1 { amount - 1 } else { amount };
+        let from_balance = Self::balance(env.clone(), from.clone());
+        let to_balance = Self::balance(env.clone(), to.clone());
+        env.storage()
+            .instance()
+            .set(&FeeKey::Balance(from), &(from_balance - debit));
+        env.storage()
+            .instance()
+            .set(&FeeKey::Balance(to), &(to_balance + credit));
+    }
+}
+
+#[test]
+fn payout_that_does_not_move_the_exact_amount_reverts() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().with_mut(|ledger| ledger.timestamp = 1_000_000);
+    let payer = Address::generate(&env);
+    let freelancer = Address::generate(&env);
+    let token = env.register(FeeToken, (payer.clone(), 10_000i128));
+    let contract = env.register(
+        TahapPay,
+        (
+            payer.clone(),
+            freelancer.clone(),
+            token.clone(),
+            Vec::from_array(&env, [500i128, 500]),
+            3600u64,
+            1_086_400u64,
+        ),
+    );
+    let client = TahapPayClient::new(&env, &contract);
+    let fee = FeeTokenClient::new(&env, &token);
+    client.fund();
+    client.submit_proof(&0, &hash(&env, 47));
+
+    for mode in [1u32, 2] {
+        fee.set_mode(&mode);
+        assert_eq!(client.try_approve(&0), Err(Ok(Error::BadAmount)));
+        assert_eq!(
+            client.get_job().milestones.get_unchecked(0).state,
+            MilestoneState::Submitted
+        );
+        assert_eq!(fee.balance(&contract), 1000);
+        assert_eq!(fee.balance(&freelancer), 0);
+    }
+
+    fee.set_mode(&0);
+    client.approve(&0);
+    assert_eq!(fee.balance(&freelancer), 500);
 }

@@ -10,9 +10,10 @@ into milestones, and then takes both sides' excuses away.
 
 ## How a job runs
 
-1. The payer deploys one contract for the job: who pays, who works,
-   which token, how much each milestone is worth, how long the review
-   window lasts, and the job deadline.
+1. The payer deploys one contract for the job and signs the terms:
+   who pays, who works, which token, how much each milestone is
+   worth, how long the review window lasts, and the job deadline.
+   The token has to be a contract that already exists.
 2. The payer funds the full amount. From here the freelancer can see
    the money sitting in the contract before writing a single line.
 3. The freelancer delivers a milestone and anchors the hash of the
@@ -24,13 +25,20 @@ into milestones, and then takes both sides' excuses away.
    payment.
 5. If the payer disputes inside the window, that milestone freezes.
    It only moves when both sides sign the same split, so neither side
-   can take the money alone.
+   can take the money alone. A dispute does not stop the freelancer
+   delivering later milestones before the deadline; delivery order
+   is enforced, settlement can run in parallel, so the payer may
+   face several review windows at once.
 6. Milestones that were never submitted go back to the payer after the
-   job deadline. Submitted work is never clawed back that way.
+   job deadline, or earlier if both sides sign a mutual cancel.
+   Submitted work is never clawed back either way.
 
-Every step emits an event, so the full history of a job — funded,
-submitted, disputed, released — can be rebuilt from the ledger. No
-server, no indexer, no account with us.
+Every state change emits an event carrying the terms or the reason
+— creation with both parties, token, amounts, window and deadline;
+release marked as approval or as a silence claim; refunds and
+cancels naming the milestone indexes. Together with the ledger
+transactions, the full history of a job can be audited without a
+server, an indexer, or an account with us.
 
 ## Why this shape
 
@@ -44,19 +52,28 @@ or any Stellar asset the two sides already use.
 
 ## Run the tests
 
+Prerequisites: Rust with the `wasm32v1-none` target, the Stellar
+CLI, and Node 22.12 or newer for the JavaScript demo.
+
 ```bash
-cargo test
+cargo test --locked
 ```
 
-Nineteen tests cover the happy path, the silent-payer claim at the exact
-second the window ends, disputes, split rounding (dust goes to the
-payer and the two payouts always add up to the milestone), reclaiming
-unsubmitted milestones, out-of-order submissions, double funding,
-double release, constructor validation including degenerate addresses, submission and funding at
-or after the deadline, a zero proof hash, a disputed split on a
-near-maximum amount, the same proof hash being rejected for a second
-milestone, stray tokens being swept without touching escrow, and
-every mutating call failing without the right signature.
+Twenty-five tests cover the happy path, the silent-payer claim at the exact
+second the window ends, disputes, delivering a later milestone while
+an earlier one is disputed, mutual cancel of pending milestones,
+split rounding (dust goes to the payer, the two payouts always add
+up to the milestone, and both split extremes settle), reclaiming
+unsubmitted milestones while submitted ones survive, out-of-order
+submissions, double funding, double release, constructor validation
+including degenerate addresses, the payer signature, and a token
+that does not exist, submission and funding at or after the
+deadline, a zero proof hash, a disputed split on a near-maximum
+amount, the same proof hash being rejected for a second milestone,
+stray tokens being swept to an agreed recipient without touching
+escrow, a payout that a fee-skimming token tries to short-change
+reverting in full, and every mutating call failing without the
+right signature.
 
 ## Run it on testnet
 
@@ -69,21 +86,31 @@ sides. Every transaction hash is printed so each step can be checked
 on a testnet explorer.
 
 ```bash
-stellar contract build
+stellar contract build --locked
 npm ci
 node scripts/demo.mjs
 ```
 
+There is also a shell version, `scripts/demo.sh`, for anyone who
+prefers the Stellar CLI. It needs two funded testnet identities
+named `payer` and `freelancer`:
+
+```bash
+stellar keys generate payer --network testnet --fund
+stellar keys generate freelancer --network testnet --fund
+bash scripts/demo.sh
+```
+
 A run from 18 December 2026, if you would rather inspect than deploy:
 
-- Contract: `CDLGH2G2CFIEVTANOUNSJ7PHKS7P7QNURPM25WZC5TQLQ3STGMTOGSYK`
-- Deploy: `59397c8f4fa15f114010a4bf9852f00468e9edfadef5c49b71e73454c93d3c51`
-- Fund: `648d9786dadcf1979b3bbec76aa73addab702233102c8e272abf81bae3697f26`
-- Submit milestone 1: `8544e70a7d9f14e503511ec489cec8d349b6c3998e48fcaf07e79b8da9609139`
-- Approve milestone 1: `cb58bc30e8a1f37216457c7cc29734ce1920167945878383dbebf004ba9fc0f5`
-- Submit milestone 2: `6a9482749b342b0f09ad62ccb91b93ea1aa49cd260219ffdef0d583bc3d72c0b`
-- Dispute milestone 2: `56d5dc865f8e7bb07d2422ff9905375fb99c86ecbb3472792eb15045c33d8448`
-- Resolve 60/40: `6172f4db346f914b6af4e7aa6bfc2951e013bf19f84120166d1894acf41b15c2`
+- Contract: `CCHFVJPFAT4AOGDV4P2M7N45TAIDNOS7IDTP2RT5I6E5YAJB5V7GSCQL`
+- Deploy: `9f18dbd3ecae536a19b02c940f3dde6022f75c344e9540ce2d05a971057ac9e2`
+- Fund: `e2ad6229cd2c22372f6e2a0a9125325ef4d3b213a0999edca5188780cd77fea1`
+- Submit milestone 1: `1b72ddeeb9f16481a325938537e26ec499335c46f2f7a9fef4df976676518d29`
+- Approve milestone 1: `ae90b4d8af2bf59a9b21e8acb2fafd32e957cdaec45ed8bae865eb7070106812`
+- Submit milestone 2: `2148ecb7f1ea7535091cb8e73402f92b99efe37471851cea63741b256d462921`
+- Dispute milestone 2: `1419b5e37654bc5e60e2974a3f8ed06df89bcd5373713ce4b669c81fca29b4de`
+- Resolve 60/40: `c991a88d85cd5c660a534287daf682d7fdb1a8659775575e1d38b058c279c679`
 
 Milestone 1 ended Released, milestone 2 ended Resolved, and the
 contract balance went back to zero.
@@ -102,7 +129,7 @@ python3 -m http.server --directory web 8000
 
 | Function | Who signs | What it does |
 | --- | --- | --- |
-| `__constructor` | deployer | Creates the job with its milestones, review window and deadline |
+| `__constructor` | payer | Creates the job with its milestones, review window and deadline |
 | `fund` | payer | Moves the full amount into the contract, once |
 | `submit_proof` | freelancer | Anchors the work hash, starts the review window |
 | `approve` | payer | Releases a submitted milestone now |
@@ -110,7 +137,8 @@ python3 -m http.server --directory web 8000
 | `dispute` | payer | Freezes a submitted milestone inside the window |
 | `resolve` | payer and freelancer | Settles a dispute with an agreed split in basis points |
 | `reclaim_unsubmitted` | payer | Takes back never-submitted milestones after the deadline |
-| `sweep_excess` | payer | Takes back tokens sent to the contract by mistake, above what open milestones owe |
+| `cancel_pending` | payer and freelancer | Refunds never-submitted milestones early, by mutual agreement |
+| `sweep_excess` | payer and freelancer | Sends tokens above what open milestones owe to an agreed recipient |
 | `get_job` | anyone | Reads the whole job in one call |
 
 ## Honest limits
@@ -124,22 +152,31 @@ python3 -m http.server --directory web 8000
 - The proof hash proves a specific file existed at a specific time.
   It does not prove the work is good. That judgement is what the
   review window is for.
-- The token is assumed to be a standard Stellar asset. Funding
-  checks the contract actually received the full amount, so a
-  fee-on-transfer token is rejected instead of leaving the escrow
-  short. A classic asset still needs the freelancer to hold a
-  trustline before payouts can land.
+- The token is assumed to be a standard Stellar asset, and both
+  sides pin its exact contract address before work starts. Funding
+  checks the contract actually received the full amount, and every
+  payout checks the exact amount left the contract and arrived, so
+  a fee-skimming token reverts instead of leaving the escrow short
+  or the freelancer underpaid. A token that lies about its own
+  balances is outside that protection. A classic asset still needs
+  the freelancer to hold a trustline before payouts can land, and
+  an issuer with clawback or freeze powers keeps those powers over
+  escrowed funds, so check who issues the token. The freelancer
+  checks the token address and the funded flag before starting.
 - The review window has a one hour floor because silence pays.
   Pick a window you would be happy to be paid by default under.
-- Contract storage is extended on every change, about a month at a
-  time, but a dispute left untouched longer than that can archive
-  and need a restore before calls work again. The money is not lost,
-  it is just asleep. Longer storage bumps would rent the contract
-  code for months up front and make deployment far more expensive.
+- Contract storage is topped up to 500,000 ledgers, roughly a
+  month, on every change. A dispute left untouched longer than
+  that can archive and need a restore before calls work again. The
+  money is not lost, it is just asleep. Longer storage bumps would
+  rent the contract code for months up front and make deployment
+  far more expensive.
 - A proof hash can only be used once per job, so the same delivery
-  cannot be sold as two milestones. Tokens sent to the contract by
-  mistake can be swept back by the payer, but only the amount above
-  what open milestones still owe.
+  cannot be sold as two milestones in one job. Nothing stops the
+  same hash appearing in a different job; that is a reputation
+  problem, not a contract one. Tokens sent to the contract by
+  mistake can be swept to a recipient both sides sign for, but only
+  the amount above what open milestones still owe.
 - One contract per job. Deployment is cheap on Stellar, and it keeps
   every job's money and history isolated from every other job.
 
