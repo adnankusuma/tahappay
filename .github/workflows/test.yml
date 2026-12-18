@@ -39,12 +39,17 @@ jobs:
       # pipefail is set explicitly, not left to the runner
       # default: without it the pipeline reports the tee status,
       # and a failing test run that still printed enough passed
-      # lines would pass this step.
+      # lines would pass this step. Only lines beginning with
+      # the test runner result marker are counted: a build
+      # script warning carrying a passed count of its own sits
+      # on a warning line, and counting every passed match in
+      # the log would let that warning clear the threshold
+      # with fewer real tests than the README claims.
       - name: Contract tests, at least 39 passing
         run: |
           set -o pipefail
           cargo test --locked 2>&1 | tee /tmp/cargo-test.log
-          passed=$(grep -Eo '[0-9]+ passed' /tmp/cargo-test.log | awk '{ total += $1 } END { print total + 0 }')
+          passed=$(grep -E '^test result:' /tmp/cargo-test.log | grep -Eo '[0-9]+ passed' | awk '{ total += $1 } END { print total + 0 }')
           echo "tests passed: $passed"
           test "$passed" -ge 39
 
@@ -496,7 +501,7 @@ jobs:
           readme=$(sed -n 's/^- Contract: `\([A-Z2-7]\{56\}\)`.*/\1/p' README.md)
           submission=$(sed -n 's/^\([A-Z2-7]\{56\}\)$/\1/p' SUBMISSION.md)
           web=$(sed -n 's/.*value="\([A-Z2-7]\{56\}\)".*/\1/p' web/index.html)
-          pinned=CDMMRJQ2UPKL2MWJJKBS24A4VDJ6GRZ3NPSDSTF6NFFNEDLZIHSUTJU6
+          pinned=CDJRUCHGRJ52VCSQZOQIGPCWFQJIFREOVHVIEC7VQRWOEZEJWSW7MVJ4
           echo "README:        $readme"
           echo "SUBMISSION.md: $submission"
           echo "web prefill:   $web"
@@ -522,6 +527,25 @@ jobs:
       # instead.
       - name: JavaScript demo refusal guards
         run: |
+          # This step runs copies of the demo, so the demo code
+          # under judgement runs before later steps judge other
+          # files from the same checkout. The five runner file
+          # command files are snapshotted in shell variables
+          # before it runs and restored and asserted at the end
+          # of this same step, before the runner reads them,
+          # the same discipline as the verify build step: code
+          # that found those paths another way cannot steer the
+          # steps after this one, and a change to any of them
+          # fails here instead of being silently undone.
+          for name in GITHUB_ENV GITHUB_PATH GITHUB_OUTPUT \
+              GITHUB_STEP_SUMMARY GITHUB_STATE; do
+            path=${!name:-}
+            snapshot=
+            if [ -n "$path" ] && [ -f "$path" ] && [ ! -L "$path" ]; then
+              snapshot=$(cat "$path")
+            fi
+            printf -v "runner_snapshot_$name" '%s' "$snapshot"
+          done
           guard_dir=$(mktemp -d "$PWD/.guard-check.XXXXXX")
           mkdir -p "$guard_dir/nested"
           cp scripts/demo.mjs "$guard_dir/nested/demo.mjs"
@@ -643,6 +667,35 @@ jobs:
           grep -qF 'https://horizon-testnet.stellar.org' scripts/demo.mjs
           grep -qF 'https://friendbot.stellar.org' scripts/demo.mjs
           test "$(grep -c 'redirect: "error"' scripts/demo.mjs)" = 3
+          runner_files_changed=0
+          for name in GITHUB_ENV GITHUB_PATH GITHUB_OUTPUT \
+              GITHUB_STEP_SUMMARY GITHUB_STATE; do
+            path=${!name:-}
+            [ -n "$path" ] || continue
+            snapshot_name="runner_snapshot_$name"
+            snapshot=${!snapshot_name:-}
+            current=
+            if [ -f "$path" ] && [ ! -L "$path" ]; then
+              current=$(cat "$path")
+            elif [ -e "$path" ] || [ -L "$path" ]; then
+              runner_files_changed=1
+            fi
+            if [ "$current" != "$snapshot" ]; then
+              runner_files_changed=1
+            fi
+            if [ -L "$path" ] || { [ -e "$path" ] && [ ! -f "$path" ]; }; then
+              rm -rf "$path"
+            fi
+            if [ -n "$snapshot" ]; then
+              printf '%s\n' "$snapshot" > "$path"
+            else
+              : > "$path"
+            fi
+          done
+          if [ "$runner_files_changed" -ne 0 ]; then
+            echo "runner file commands changed during the JavaScript refusal guards; restored" >&2
+            exit 1
+          fi
       # The demo against a local stub server, still no network
       # beyond loopback. The stub plays friendbot, the RPC, and
       # Horizon well enough for the whole demo to run against
@@ -688,6 +741,20 @@ jobs:
       # copy for the same resolution reason as the guard step.
       - name: JavaScript demo against a local stub
         run: |
+          # The runner file commands are snapshotted before the
+          # demo copies run and restored and asserted at the end
+          # of this step, for the same reason as the refusal
+          # step above: judged code must not steer the shell
+          # exercise that follows it.
+          for name in GITHUB_ENV GITHUB_PATH GITHUB_OUTPUT \
+              GITHUB_STEP_SUMMARY GITHUB_STATE; do
+            path=${!name:-}
+            snapshot=
+            if [ -n "$path" ] && [ -f "$path" ] && [ ! -L "$path" ]; then
+              snapshot=$(cat "$path")
+            fi
+            printf -v "runner_snapshot_$name" '%s' "$snapshot"
+          done
           stub_dir=$(mktemp -d "$PWD/.stub-check.XXXXXX")
           mkdir -p "$stub_dir/nested" "$stub_dir/target/wasm32v1-none/release"
           cp target/wasm32v1-none/release/tahappay.wasm \
@@ -881,7 +948,7 @@ jobs:
                 ? [entry("note", xdr.ScVal.scvString(
                     "finaljob\u202a\u202b\u202c\u202d\u202e" +
                     "\u2061\u2062\u2063\u2064\u2066\u2067" +
-                    "\u2068\u2069\u115f\u1160\u3164\uffa0\u0600\u0605\u06dd\u070f\u0890\u0891\u08e2\u17b4\u17b5\u180b\u180d\u{110bd}\u{110cd}\u{13430}\u{1343f}\u{1bca0}\u{1bca3}\u{1d173}\u{1d182}note"))]
+                    "\u2068\u2069\u115f\u1160\u3164\uffa0\u0600\u0605\u06dd\u070f\u0890\u0891\u08e2\u17b4\u17b5\u180b\u180d\u180f\u{110bd}\u{110cd}\u{13430}\u{1343f}\u{1bca0}\u{1bca3}\u{1d173}\u{1d182}note"))]
                 : []),
               entry("payer", new Address(payer).toScVal()),
               entry("review_window", u64(reviewWindow)),
@@ -1134,7 +1201,7 @@ jobs:
                 res.writeHead(200, { "content-type": "application/json" });
                 res.end(JSON.stringify({
                   jsonrpc: "2.0", id: call.id,
-                  error: { code: -32600, message: "hostile \u001b[31mRED\revil\u061c\u200b\u200c\u200d\u200e\u200f\u2028\u2029\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u2066\u2067\u2068\u2069\u00ad\ufeff\u0007\u007f\u009b\u115f\u1160\u3164\uffa0\u{E0001}\u{E0020}\u{E007F}\u{FFF9}\u{FFFB}\u{206A}\u{206F}\u{180E}\u{034F}\u{FE00}\u{FE0F}\u{E0100}\u{E01EF}\u0600\u0605\u06dd\u070f\u0890\u0891\u08e2\u17b4\u17b5\u180b\u180d\u{110bd}\u{110cd}\u{13430}\u{1343f}\u{1bca0}\u{1bca3}\u{1d173}\u{1d182}" },
+                  error: { code: -32600, message: "hostile \u001b[31mRED\revil\u061c\u200b\u200c\u200d\u200e\u200f\u2028\u2029\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u2066\u2067\u2068\u2069\u00ad\ufeff\u0007\u007f\u009b\u115f\u1160\u3164\uffa0\u{E0001}\u{E0020}\u{E007F}\u{FFF9}\u{FFFB}\u{206A}\u{206F}\u{180E}\u{034F}\u{FE00}\u{FE0F}\u{E0100}\u{E01EF}\u0600\u0605\u06dd\u070f\u0890\u0891\u08e2\u17b4\u17b5\u180b\u180d\u180f\u{110bd}\u{110cd}\u{13430}\u{1343f}\u{1bca0}\u{1bca3}\u{1d173}\u{1d182}" },
                 }));
                 return;
               }
@@ -1325,7 +1392,7 @@ jobs:
               '\330\200' '\330\205' '\333\235' '\334\217' \
               '\340\242\220' '\340\242\221' '\340\243\242' \
               '\341\236\264' '\341\236\265' '\341\240\213' \
-              '\341\240\215' '\360\221\202\275' '\360\221\203\215' \
+              '\341\240\215' '\341\240\217' '\360\221\202\275' '\360\221\203\215' \
               '\360\223\220\260' '\360\223\220\277' \
               '\360\233\262\240' '\360\233\262\243' \
               '\360\235\205\263' '\360\235\206\202'; do
@@ -1399,7 +1466,7 @@ jobs:
               '\330\200' '\330\205' '\333\235' '\334\217' \
               '\340\242\220' '\340\242\221' '\340\243\242' \
               '\341\236\264' '\341\236\265' '\341\240\213' \
-              '\341\240\215' '\360\221\202\275' '\360\221\203\215' \
+              '\341\240\215' '\341\240\217' '\360\221\202\275' '\360\221\203\215' \
               '\360\223\220\260' '\360\223\220\277' \
               '\360\233\262\240' '\360\233\262\243' \
               '\360\235\205\263' '\360\235\206\202'; do
@@ -1566,6 +1633,75 @@ jobs:
           cp "$stub_dir/tahappay.wasm.good" \
             "$stub_dir/target/wasm32v1-none/release/tahappay.wasm"
           echo "wrong wasm in target: refused on the pin"
+          runner_files_changed=0
+          for name in GITHUB_ENV GITHUB_PATH GITHUB_OUTPUT \
+              GITHUB_STEP_SUMMARY GITHUB_STATE; do
+            path=${!name:-}
+            [ -n "$path" ] || continue
+            snapshot_name="runner_snapshot_$name"
+            snapshot=${!snapshot_name:-}
+            current=
+            if [ -f "$path" ] && [ ! -L "$path" ]; then
+              current=$(cat "$path")
+            elif [ -e "$path" ] || [ -L "$path" ]; then
+              runner_files_changed=1
+            fi
+            if [ "$current" != "$snapshot" ]; then
+              runner_files_changed=1
+            fi
+            if [ -L "$path" ] || { [ -e "$path" ] && [ ! -f "$path" ]; }; then
+              rm -rf "$path"
+            fi
+            if [ -n "$snapshot" ]; then
+              printf '%s\n' "$snapshot" > "$path"
+            else
+              : > "$path"
+            fi
+          done
+          if [ "$runner_files_changed" -ne 0 ]; then
+            echo "runner file commands changed during the JavaScript stub exercise; restored" >&2
+            exit 1
+          fi
+      # The JavaScript exercises ran copies of the demo from
+      # this checkout, and the shell exercise below greps and
+      # runs scripts/demo.sh from the same checkout. Nothing
+      # the demo copies did may have changed the tree the
+      # shell exercise judges: a patched demo.sh would be
+      # judged as if it were the pushed one. The status exit
+      # code is checked before filtering, build output and
+      # dependencies are the only allowed leftovers, the
+      # ignored redirect files are named explicitly because
+      # the status cannot see them, and index flags that hide
+      # a tracked file from the status are refused outright.
+      - name: Tree is clean after the JavaScript exercises
+        run: |
+          if ! git -c core.fsmonitor= status --porcelain \
+              --untracked-files=all > /tmp/git-status.txt; then
+            echo "git status failed after the JavaScript exercises" >&2
+            exit 1
+          fi
+          awk '!/^.. (target|node_modules)\//' /tmp/git-status.txt \
+            > /tmp/git-dirty.txt
+          if [ -s /tmp/git-dirty.txt ]; then
+            echo "working tree changed during the JavaScript exercises:" >&2
+            cat /tmp/git-dirty.txt >&2
+            exit 1
+          fi
+          if git ls-files -v | grep -q '^[a-zS]'; then
+            echo "a tracked file is hidden from git status by an index flag" >&2
+            git ls-files -v | grep '^[a-zS]' >&2
+            exit 1
+          fi
+          test ! -e .env
+          test ! -L .env
+          test ! -e .cargo/config
+          test ! -L .cargo/config
+          test ! -e .cargo/config.toml
+          test ! -L .cargo/config.toml
+          test ! -e .stellar
+          test ! -L .stellar
+          test ! -e rust-toolchain
+          test ! -L rust-toolchain
       # The shell demo guards, exercised against a fake Stellar
       # CLI so nothing touches the network or a real identity.
       # Planted build and network variables must not reach the
@@ -1582,6 +1718,19 @@ jobs:
       # must carry their proof hashes.
       - name: Shell demo guards with a fake Stellar CLI
         run: |
+          # The runner file commands are snapshotted before the
+          # shell demo runs and restored and asserted at the end
+          # of this step, so the tree check after it runs with
+          # the environment this step started with.
+          for name in GITHUB_ENV GITHUB_PATH GITHUB_OUTPUT \
+              GITHUB_STEP_SUMMARY GITHUB_STATE; do
+            path=${!name:-}
+            snapshot=
+            if [ -n "$path" ] && [ -f "$path" ] && [ ! -L "$path" ]; then
+              snapshot=$(cat "$path")
+            fi
+            printf -v "runner_snapshot_$name" '%s' "$snapshot"
+          done
           fake_dir=$(mktemp -d)
           log="$fake_dir/calls.log"
           : > "$log"
@@ -1626,8 +1775,8 @@ jobs:
                 python3 -c 'import sys; sys.stderr.write("x" * 1000001)'
                 exit 0
               fi
-              printf 'fake build stdout \033[31mred\033[0m\revil\330\234\342\200\213\342\200\214\342\200\215\342\200\216\342\200\217\342\200\250\342\200\251\342\200\256\342\201\240\342\201\246\302\255\302\205\357\273\277\363\240\200\201\363\240\200\240\363\240\201\277\357\277\271\357\277\273\342\201\252\342\201\257\341\240\216\315\217\357\270\200\357\270\217\363\240\204\200\363\240\207\257\177\302\233\342\200\252\342\200\253\342\200\254\342\200\255\342\201\241\342\201\242\342\201\243\342\201\244\342\201\247\342\201\250\342\201\251\341\205\237\341\205\240\343\205\244\357\276\240\330\200\330\205\333\235\334\217\340\242\220\340\242\221\340\243\242\341\236\264\341\236\265\341\240\213\341\240\215\360\221\202\275\360\221\203\215\360\223\220\260\360\223\220\277\360\233\262\240\360\233\262\243\360\235\205\263\360\235\206\202\n'
-              printf 'fake build output \033[31mred\033[0m\revil\330\234\342\200\213\342\200\214\342\200\215\342\200\216\342\200\217\342\200\250\342\200\251\342\200\256\342\201\240\342\201\246\302\255\302\205\357\273\277\363\240\200\201\363\240\200\240\363\240\201\277\357\277\271\357\277\273\342\201\252\342\201\257\341\240\216\315\217\357\270\200\357\270\217\363\240\204\200\363\240\207\257\177\302\233\342\200\252\342\200\253\342\200\254\342\200\255\342\201\241\342\201\242\342\201\243\342\201\244\342\201\247\342\201\250\342\201\251\341\205\237\341\205\240\343\205\244\357\276\240\330\200\330\205\333\235\334\217\340\242\220\340\242\221\340\243\242\341\236\264\341\236\265\341\240\213\341\240\215\360\221\202\275\360\221\203\215\360\223\220\260\360\223\220\277\360\233\262\240\360\233\262\243\360\235\205\263\360\235\206\202\n' >&2
+              printf 'fake build stdout \033[31mred\033[0m\revil\330\234\342\200\213\342\200\214\342\200\215\342\200\216\342\200\217\342\200\250\342\200\251\342\200\256\342\201\240\342\201\246\302\255\302\205\357\273\277\363\240\200\201\363\240\200\240\363\240\201\277\357\277\271\357\277\273\342\201\252\342\201\257\341\240\216\315\217\357\270\200\357\270\217\363\240\204\200\363\240\207\257\177\302\233\342\200\252\342\200\253\342\200\254\342\200\255\342\201\241\342\201\242\342\201\243\342\201\244\342\201\247\342\201\250\342\201\251\341\205\237\341\205\240\343\205\244\357\276\240\330\200\330\205\333\235\334\217\340\242\220\340\242\221\340\243\242\341\236\264\341\236\265\341\240\213\341\240\215\341\240\217\360\221\202\275\360\221\203\215\360\223\220\260\360\223\220\277\360\233\262\240\360\233\262\243\360\235\205\263\360\235\206\202\n'
+              printf 'fake build output \033[31mred\033[0m\revil\330\234\342\200\213\342\200\214\342\200\215\342\200\216\342\200\217\342\200\250\342\200\251\342\200\256\342\201\240\342\201\246\302\255\302\205\357\273\277\363\240\200\201\363\240\200\240\363\240\201\277\357\277\271\357\277\273\342\201\252\342\201\257\341\240\216\315\217\357\270\200\357\270\217\363\240\204\200\363\240\207\257\177\302\233\342\200\252\342\200\253\342\200\254\342\200\255\342\201\241\342\201\242\342\201\243\342\201\244\342\201\247\342\201\250\342\201\251\341\205\237\341\205\240\343\205\244\357\276\240\330\200\330\205\333\235\334\217\340\242\220\340\242\221\340\243\242\341\236\264\341\236\265\341\240\213\341\240\215\341\240\217\360\221\202\275\360\221\203\215\360\223\220\260\360\223\220\277\360\233\262\240\360\233\262\243\360\235\205\263\360\235\206\202\n' >&2
               if [ "${FAKE_BUILD_FAIL:-}" = "1" ]; then
                 exit 3
               fi
@@ -1849,7 +1998,7 @@ jobs:
               '\330\200' '\330\205' '\333\235' '\334\217' \
               '\340\242\220' '\340\242\221' '\340\243\242' \
               '\341\236\264' '\341\236\265' '\341\240\213' \
-              '\341\240\215' '\360\221\202\275' '\360\221\203\215' \
+              '\341\240\215' '\341\240\217' '\360\221\202\275' '\360\221\203\215' \
               '\360\223\220\260' '\360\223\220\277' \
               '\360\233\262\240' '\360\233\262\243' \
               '\360\235\205\263' '\360\235\206\202'; do
@@ -2187,7 +2336,7 @@ jobs:
               '\330\200' '\330\205' '\333\235' '\334\217' \
               '\340\242\220' '\340\242\221' '\340\243\242' \
               '\341\236\264' '\341\236\265' '\341\240\213' \
-              '\341\240\215' '\360\221\202\275' '\360\221\203\215' \
+              '\341\240\215' '\341\240\217' '\360\221\202\275' '\360\221\203\215' \
               '\360\223\220\260' '\360\223\220\277' \
               '\360\233\262\240' '\360\233\262\243' \
               '\360\235\205\263' '\360\235\206\202'; do
@@ -2263,3 +2412,70 @@ jobs:
           echo "documented invocation: ran clean on PATH and HOME alone"
           cp "$fake_dir/tahappay.wasm" target/wasm32v1-none/release/tahappay.wasm
           rm -rf "$fake_dir"
+          runner_files_changed=0
+          for name in GITHUB_ENV GITHUB_PATH GITHUB_OUTPUT \
+              GITHUB_STEP_SUMMARY GITHUB_STATE; do
+            path=${!name:-}
+            [ -n "$path" ] || continue
+            snapshot_name="runner_snapshot_$name"
+            snapshot=${!snapshot_name:-}
+            current=
+            if [ -f "$path" ] && [ ! -L "$path" ]; then
+              current=$(cat "$path")
+            elif [ -e "$path" ] || [ -L "$path" ]; then
+              runner_files_changed=1
+            fi
+            if [ "$current" != "$snapshot" ]; then
+              runner_files_changed=1
+            fi
+            if [ -L "$path" ] || { [ -e "$path" ] && [ ! -f "$path" ]; }; then
+              rm -rf "$path"
+            fi
+            if [ -n "$snapshot" ]; then
+              printf '%s\n' "$snapshot" > "$path"
+            else
+              : > "$path"
+            fi
+          done
+          if [ "$runner_files_changed" -ne 0 ]; then
+            echo "runner file commands changed during the shell exercise; restored" >&2
+            exit 1
+          fi
+      # The shell exercise ran the shell demo from this checkout.
+      # Nothing it did may have changed the tree either: the
+      # build output it leaves in the target directory is the
+      # only allowed leftover, and any other change is worth
+      # failing on here rather than leaving unnoticed. The
+      # status exit code is checked before filtering, the
+      # ignored redirect files are named explicitly because
+      # the status cannot see them, and index flags that hide
+      # a tracked file from the status are refused outright.
+      - name: Tree is clean after the shell exercise
+        run: |
+          if ! git -c core.fsmonitor= status --porcelain \
+              --untracked-files=all > /tmp/git-status.txt; then
+            echo "git status failed after the shell exercise" >&2
+            exit 1
+          fi
+          awk '!/^.. (target|node_modules)\//' /tmp/git-status.txt \
+            > /tmp/git-dirty.txt
+          if [ -s /tmp/git-dirty.txt ]; then
+            echo "working tree changed during the shell exercise:" >&2
+            cat /tmp/git-dirty.txt >&2
+            exit 1
+          fi
+          if git ls-files -v | grep -q '^[a-zS]'; then
+            echo "a tracked file is hidden from git status by an index flag" >&2
+            git ls-files -v | grep '^[a-zS]' >&2
+            exit 1
+          fi
+          test ! -e .env
+          test ! -L .env
+          test ! -e .cargo/config
+          test ! -L .cargo/config
+          test ! -e .cargo/config.toml
+          test ! -L .cargo/config.toml
+          test ! -e .stellar
+          test ! -L .stellar
+          test ! -e rust-toolchain
+          test ! -L rust-toolchain

@@ -291,14 +291,14 @@ passing it fails the run instead of truncating the answer.
 
 A run from 18 December 2026, if you would rather inspect than deploy:
 
-- Contract: `CDMMRJQ2UPKL2MWJJKBS24A4VDJ6GRZ3NPSDSTF6NFFNEDLZIHSUTJU6`
-- Deploy: `f81c6f42a282b3306721f75ee18a75268281d295ce4105975cfcd06d31ff0b06`
-- Fund: `b224e526cda665492ba62b4ad64b1ed9607e974540dcff19cf03eeb1f7c2d004`
-- Submit milestone 1: `216f87d19720a5aef7830a58f2f5bedcf5ff8f79a56672921d4f9ca2cb986029`
-- Approve milestone 1: `2c3d16ea86ed23e68e833e98e2266505a73a86dfe4a980dcc2ed8942581f1f65`
-- Submit milestone 2: `e15cd1793645d3cfb4d6a052ad953ff5b53f23764a5879484ea52ebefa0d469b`
-- Dispute milestone 2: `bb23cee0240a89633f213ccfc9c6f9f9298e3989c9f310413f2dcef5e19cc0b9`
-- Resolve 60/40: `0198bbdeefc6bd8b7226f1fd70543877b5dbe9ee03092d6f49b6b2305908f52f`
+- Contract: `CDJRUCHGRJ52VCSQZOQIGPCWFQJIFREOVHVIEC7VQRWOEZEJWSW7MVJ4`
+- Deploy: `50fc8749724473c081a2899b8ee05d6850503890fbe815a7086e32b51f4548a3`
+- Fund: `d12421f4dd4bf48deea356d473123e9562d4367574cc815df5f0d8af3bf8ebca`
+- Submit milestone 1: `98c3431bcab02b6ced3b90274698f22f0660d5a4650e16affbcad4d4955d6315`
+- Approve milestone 1: `78fdd43668e4c599aa4364e68306d2810db205933a1ea0bbfc48b67dc2f62f6b`
+- Submit milestone 2: `9badde0956cf14eb97f306c532b668e66374396757435c4f7614be955dd0365b`
+- Dispute milestone 2: `516e4b6981d1ff9e95fa722c746db5f215c57bdc51a58ad6f1f4224e16c2e432`
+- Resolve 60/40: `4327067b65574e20d25b063b7d92e303cec4e99492f448af8178e28c8d3f1d10`
 
 Contract wasm hash: `0c4eaa56dea78a701a7874f9ef7a73e2700d91416bf298a201006f278b3f9c08`. The web page refuses to
 render a job whose contract code does not match this hash.
