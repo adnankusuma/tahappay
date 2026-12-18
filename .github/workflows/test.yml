@@ -137,9 +137,57 @@ jobs:
           echo "3b63e324c205273d06bced9a629b8b797b39bd160c75badfc261cebf0fcba67b  /tmp/stellar-cli.tar.gz" | sha256sum -c -
           tar xzf /tmp/stellar-cli.tar.gz -C /tmp
           /tmp/stellar --version
+      # The build runs code from the checkout, build scripts
+      # included. The runner file commands are how a step steers
+      # the steps after it: GITHUB_ENV and GITHUB_PATH change the
+      # environment and PATH later steps run with, GITHUB_OUTPUT
+      # and GITHUB_STATE feed later expressions, and
+      # GITHUB_STEP_SUMMARY writes the run summary. Build-time
+      # code that appended to any of them could bend the guard
+      # steps below, for example by putting a planted directory
+      # first on PATH for the fake CLI exercises. The build runs
+      # with all five variables removed from its environment, and
+      # the files are snapshotted before it and restored after it
+      # in this same step, before the runner reads them, so even
+      # build code that finds the paths another way, through the
+      # parent process environment or the runner temp directory,
+      # cannot steer anything after this step. The snapshot
+      # lives in shell variables, not in a temporary file the
+      # build could find and rewrite before the restore. A file
+      # the build replaced with a link, a directory, or anything
+      # but a plain file is removed first, so restoring cannot
+      # be redirected through it or block on it.
       - name: Built wasm matches the published hash
         run: |
-          /tmp/stellar contract build --locked
+          for name in GITHUB_ENV GITHUB_PATH GITHUB_OUTPUT \
+              GITHUB_STEP_SUMMARY GITHUB_STATE; do
+            path=${!name:-}
+            snapshot=
+            if [ -n "$path" ] && [ -f "$path" ] && [ ! -L "$path" ]; then
+              snapshot=$(cat "$path")
+            fi
+            printf -v "runner_snapshot_$name" '%s' "$snapshot"
+          done
+          build_status=0
+          env -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT \
+            -u GITHUB_STEP_SUMMARY -u GITHUB_STATE \
+            /tmp/stellar contract build --locked || build_status=$?
+          for name in GITHUB_ENV GITHUB_PATH GITHUB_OUTPUT \
+              GITHUB_STEP_SUMMARY GITHUB_STATE; do
+            path=${!name:-}
+            [ -n "$path" ] || continue
+            if [ -L "$path" ] || { [ -e "$path" ] && [ ! -f "$path" ]; }; then
+              rm -rf "$path"
+            fi
+            snapshot_name="runner_snapshot_$name"
+            snapshot=${!snapshot_name:-}
+            if [ -n "$snapshot" ]; then
+              printf '%s\n' "$snapshot" > "$path"
+            else
+              : > "$path"
+            fi
+          done
+          test "$build_status" -eq 0
           built=$(sha256sum target/wasm32v1-none/release/tahappay.wasm | cut -d' ' -f1)
           pinned=$(sed -n 's/^Contract wasm hash: `\([0-9a-f]\{64\}\)`.*/\1/p' README.md)
           echo "built:  $built"
@@ -195,6 +243,18 @@ jobs:
           test ! -L .cargo/config.toml
           test ! -e .stellar
           test ! -L .stellar
+          # The build step above ran checkout code. It must keep
+          # running with the runner file command variables
+          # removed, or build-time code could steer this and
+          # every later guard step through GITHUB_ENV or
+          # GITHUB_PATH. Deleting the removal fails here.
+          for name in GITHUB_ENV GITHUB_PATH GITHUB_OUTPUT \
+              GITHUB_STEP_SUMMARY GITHUB_STATE; do
+            grep -qF -- "-u $name" .github/workflows/test.yml || {
+              echo "build step no longer removes $name" >&2
+              exit 1
+            }
+          done
 
       # The recorded demo contract id is copied into the README,
       # the submission text, and the web page prefill. All three
@@ -208,7 +268,7 @@ jobs:
           readme=$(sed -n 's/^- Contract: `\([A-Z2-7]\{56\}\)`.*/\1/p' README.md)
           submission=$(sed -n 's/^\([A-Z2-7]\{56\}\)$/\1/p' SUBMISSION.md)
           web=$(sed -n 's/.*value="\([A-Z2-7]\{56\}\)".*/\1/p' web/index.html)
-          pinned=CBVMZZCNS3Y2N7IGFWYQPJ3ABO4XMIPLDM6FBX56YRD2Y6TIAH76DQLK
+          pinned=CDS5CJGVWME4ZHM2YNIKSPJ5W3VZWJLUHUXAVBXUL45IXYTITCCXK33Q
           echo "README:        $readme"
           echo "SUBMISSION.md: $submission"
           echo "web prefill:   $web"
@@ -384,8 +444,10 @@ jobs:
       # with or whose header is stale, a send hash or envelope
       # that is not the one signed, a deployed contract id that
       # is not the derived one with meta and result agreeing on
-      # the wrong id, and mutate each final field the demo
-      # checks. Two mutation spot-checks delete a guard from a
+      # the wrong id, answer with bodies over the size cap or
+      # a friendbot body that never ends, carry hostile text
+      # in the final job the demo prints, and mutate each
+      # final field the demo checks. Two mutation spot-checks delete a guard from a
       # copy of the demo and show the hostile mode then passes
       # or the good run then fails, so the modes are known to
       # exercise the guards they name. The demo copy points
@@ -587,6 +649,12 @@ jobs:
                 milestone(amounts[1], states[1],
                   proof("milestone two delivery", m === "wrong-final-proof-2")),
               ])),
+              ...(m === "hostile-final-job"
+                ? [entry("note", xdr.ScVal.scvString(
+                    "finaljob\u202a\u202b\u202c\u202d\u202e" +
+                    "\u2061\u2062\u2063\u2064\u2066\u2067" +
+                    "\u2068\u2069\u115f\u1160\u3164\uffa0note"))]
+                : []),
               entry("payer", new Address(payer).toScVal()),
               entry("review_window", u64(reviewWindow)),
               entry("token", new Address(token).toScVal()),
@@ -734,6 +802,13 @@ jobs:
             if (req.method === "GET") {
               if (req.url.startsWith("/ledgers")) {
                 res.writeHead(200, { "content-type": "application/json" });
+                if (m === "horizon-oversized") {
+                  res.end(JSON.stringify({
+                    _embedded: { records: [{ sequence: 100 }] },
+                    padding: "x".repeat(2_000_000),
+                  }));
+                  return;
+                }
                 const sequence = m === "ledger-disagreement" ? 200 : 100;
                 res.end(JSON.stringify({ _embedded: { records: [{ sequence }] } }));
                 return;
@@ -762,6 +837,9 @@ jobs:
                   delete body.result_meta_xdr;
                   delete body.result_xdr;
                 }
+                if (m === "horizon-tx-oversized") {
+                  body.padding = "x".repeat(2_000_000);
+                }
                 res.writeHead(200, { "content-type": "application/json" });
                 res.end(JSON.stringify(body));
                 return;
@@ -769,6 +847,15 @@ jobs:
               if (m === "friendbot-redirect") {
                 res.writeHead(302, { location: "/redirected" });
                 res.end();
+                return;
+              }
+              if (m === "friendbot-never-ending") {
+                // Headers and a first chunk, then nothing, ever.
+                // The demo cancels the body it does not read, so
+                // the run carries on; a demo that waited for the
+                // body to finish would hang here.
+                res.writeHead(200, { "content-type": "text/plain" });
+                res.write("funding");
                 return;
               }
               res.writeHead(200, { "content-type": "text/plain" });
@@ -784,6 +871,19 @@ jobs:
                 return;
               }
               const call = JSON.parse(body);
+              // Oversized on simulate, not on the account read:
+              // the SDK folds every account-read failure into
+              // "Account not found", which would hide whether
+              // the size cap is what stopped the run.
+              if (m === "rpc-oversized" &&
+                  call.method === "simulateTransaction") {
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end(JSON.stringify({
+                  jsonrpc: "2.0", id: call.id,
+                  result: { padding: "x".repeat(2_000_000) },
+                }));
+                return;
+              }
               const reply = (result) => {
                 res.writeHead(200, { "content-type": "application/json" });
                 res.end(JSON.stringify({ jsonrpc: "2.0", id: call.id, result }));
@@ -800,7 +900,7 @@ jobs:
                 res.writeHead(200, { "content-type": "application/json" });
                 res.end(JSON.stringify({
                   jsonrpc: "2.0", id: call.id,
-                  error: { code: -32600, message: "hostile \u001b[31mRED\revil\u061c\u200b\u200c\u200d\u200e\u200f\u2028\u2029\u202e\u2060\u00ad\ufeff\u0007\u{E0001}\u{E0020}\u{E007F}\u{FFF9}\u{FFFB}\u{206A}\u{206F}\u{180E}\u{034F}\u{FE00}\u{FE0F}\u{E0100}\u{E01EF}" },
+                  error: { code: -32600, message: "hostile \u001b[31mRED\revil\u061c\u200b\u200c\u200d\u200e\u200f\u2028\u2029\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u2066\u2067\u2068\u2069\u00ad\ufeff\u0007\u007f\u009b\u115f\u1160\u3164\uffa0\u{E0001}\u{E0020}\u{E007F}\u{FFF9}\u{FFFB}\u{206A}\u{206F}\u{180E}\u{034F}\u{FE00}\u{FE0F}\u{E0100}\u{E01EF}" },
                 }));
                 return;
               }
@@ -987,12 +1087,61 @@ jobs:
               '\363\240\201\277' '\357\277\271' '\357\277\273' \
               '\342\201\252' '\342\201\257' '\341\240\216' \
               '\315\217' '\357\270\200' '\357\270\217' \
-              '\363\240\204\200' '\363\240\207\257'; do
+              '\363\240\204\200' '\363\240\207\257' '\177' '\302\233' '\342\200\252' '\342\200\253' '\342\200\254' '\342\200\255' '\342\201\241' '\342\201\242' '\342\201\243' '\342\201\244' '\342\201\246' '\342\201\247' '\342\201\250' '\342\201\251' '\341\205\237' '\341\205\240' '\343\205\244' '\357\276\240'; do
             if printf '%s' "$out" | grep -q "$(printf "$seq")"; then
               echo "hostile error: sequence $seq reached the output" >&2; exit 1
             fi
           done
           echo "hostile error: printed cleaned"
+          # Response bodies are bounded. An RPC answer and both
+          # Horizon answers over the cap fail the run instead of
+          # being buffered whole, and a friendbot body that
+          # never ends does not hold the run open: the demo
+          # cancels what it does not read and the whole run
+          # succeeds against the stub.
+          expect_stub_failure "oversized RPC body" rpc-oversized \
+            "maxContentLength"
+          expect_stub_failure "oversized Horizon ledger body" \
+            horizon-oversized "larger than this demo will read"
+          expect_stub_failure "oversized Horizon transaction body" \
+            horizon-tx-oversized "larger than this demo will read"
+          echo friendbot-never-ending > "$stub_dir/mode"
+          if ! out=$(run_stub); then
+            echo "never-ending friendbot body: expected success, got:" >&2
+            printf '%s\n' "$out" >&2; exit 1
+          fi
+          printf '%s\n' "$out" | grep -qF \
+            "Milestone 1 Released, milestone 2 Resolved, contract balance zero." || {
+            echo "never-ending friendbot body: settled line missing:" >&2
+            printf '%s\n' "$out" >&2; exit 1
+          }
+          echo "never-ending friendbot body: cancelled, run succeeded"
+          # The final job is printed as JSON through the same
+          # cleaner as error text. A job carrying hostile text
+          # in a field the demo does not check still settles,
+          # and none of the sequences JSON escaping leaves
+          # alone may reach the output.
+          echo hostile-final-job > "$stub_dir/mode"
+          if ! out=$(run_stub); then
+            echo "hostile final job: expected success, got:" >&2
+            printf '%s\n' "$out" >&2; exit 1
+          fi
+          printf '%s\n' "$out" | grep -qF "finaljob" || {
+            echo "hostile final job: cleaned note text missing:" >&2
+            printf '%s\n' "$out" >&2; exit 1
+          }
+          for seq in '\342\200\252' '\342\200\253' \
+              '\342\200\254' '\342\200\255' '\342\200\256' \
+              '\342\201\241' '\342\201\242' '\342\201\243' \
+              '\342\201\244' '\342\201\246' '\342\201\247' \
+              '\342\201\250' '\342\201\251' '\341\205\237' \
+              '\341\205\240' '\343\205\244' '\357\276\240'; do
+            if printf '%s' "$out" | grep -q "$(printf "$seq")"; then
+              echo "hostile final job: sequence $seq reached the output" >&2
+              exit 1
+            fi
+          done
+          echo "hostile final job: printed cleaned"
           # The whole demo against the stub, then the Horizon
           # comparison and final-field mutations. Each mutation
           # changes one thing the demo checks, so deleting that
@@ -1154,8 +1303,10 @@ jobs:
       # CLI so nothing touches the network or a real identity.
       # Planted build and network variables must not reach the
       # CLI, the planted rustc wrapper must never run, the
-      # build stdout and stderr must both come back cleaned
-      # with the build status kept, a CLI that is not 30.1.0
+      # build stdout and stderr and the invoke and resolve
+      # answers must all come back cleaned with the build
+      # status kept, cargo and rustc must be resolved and
+      # printed with the other programs, a CLI that is not 30.1.0
       # must be refused before any other CLI call, the
       # documented empty-environment invocation must run on
       # PATH and HOME alone, and the approve and dispute calls
@@ -1198,8 +1349,8 @@ jobs:
                 echo "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
               fi ;;
             *"contract build"*)
-              printf 'fake build stdout \033[31mred\033[0m\revil\330\234\342\200\213\342\200\214\342\200\215\342\200\216\342\200\217\342\200\250\342\200\251\342\200\256\342\201\240\342\201\246\302\255\302\205\357\273\277\363\240\200\201\363\240\200\240\363\240\201\277\357\277\271\357\277\273\342\201\252\342\201\257\341\240\216\315\217\357\270\200\357\270\217\363\240\204\200\363\240\207\257\n'
-              printf 'fake build output \033[31mred\033[0m\revil\330\234\342\200\213\342\200\214\342\200\215\342\200\216\342\200\217\342\200\250\342\200\251\342\200\256\342\201\240\342\201\246\302\255\302\205\357\273\277\363\240\200\201\363\240\200\240\363\240\201\277\357\277\271\357\277\273\342\201\252\342\201\257\341\240\216\315\217\357\270\200\357\270\217\363\240\204\200\363\240\207\257\n' >&2
+              printf 'fake build stdout \033[31mred\033[0m\revil\330\234\342\200\213\342\200\214\342\200\215\342\200\216\342\200\217\342\200\250\342\200\251\342\200\256\342\201\240\342\201\246\302\255\302\205\357\273\277\363\240\200\201\363\240\200\240\363\240\201\277\357\277\271\357\277\273\342\201\252\342\201\257\341\240\216\315\217\357\270\200\357\270\217\363\240\204\200\363\240\207\257\177\302\233\342\200\252\342\200\253\342\200\254\342\200\255\342\201\241\342\201\242\342\201\243\342\201\244\342\201\247\342\201\250\342\201\251\341\205\237\341\205\240\343\205\244\357\276\240\n'
+              printf 'fake build output \033[31mred\033[0m\revil\330\234\342\200\213\342\200\214\342\200\215\342\200\216\342\200\217\342\200\250\342\200\251\342\200\256\342\201\240\342\201\246\302\255\302\205\357\273\277\363\240\200\201\363\240\200\240\363\240\201\277\357\277\271\357\277\273\342\201\252\342\201\257\341\240\216\315\217\357\270\200\357\270\217\363\240\204\200\363\240\207\257\177\302\233\342\200\252\342\200\253\342\200\254\342\200\255\342\201\241\342\201\242\342\201\243\342\201\244\342\201\247\342\201\250\342\201\251\341\205\237\341\205\240\343\205\244\357\276\240\n' >&2
               if [ "${FAKE_BUILD_FAIL:-}" = "1" ]; then
                 exit 3
               fi
@@ -1252,6 +1403,8 @@ jobs:
                 "$funded" "$review" "$dl" "$fb" \
                 "$amount1" "$state1" "$amount2" "$state2"
               ;;
+            *" resolve "*)
+              printf 'resolve ok \033[31mred\033[0m\revil\177\302\233\342\200\252\342\200\253\342\200\254\342\200\255\342\201\241\342\201\242\342\201\243\342\201\244\342\201\247\342\201\250\342\201\251\341\205\237\341\205\240\343\205\244\357\276\240\n' ;;
             *"balance"*)
               if [ "${FAKE_BALANCE:-}" = "nonzero" ]; then
                 echo '"5"'
@@ -1260,7 +1413,8 @@ jobs:
               else
                 echo '"0"'
               fi ;;
-            *) echo ok ;;
+            *)
+              printf 'invoke ok \033[31mred\033[0m\revil\177\302\233\342\200\252\342\200\253\342\200\254\342\200\255\342\201\241\342\201\242\342\201\243\342\201\244\342\201\247\342\201\250\342\201\251\341\205\237\341\205\240\343\205\244\357\276\240\n' ;;
           esac
           FAKE
           chmod +x "$fake_dir/evil" "$fake_dir/stellar"
@@ -1320,7 +1474,7 @@ jobs:
           # resolved through the same resolve_tool path as the
           # rest rather than looked up by name later.
           for label in env sed mktemp cat rm date cut cmp \
-              'sha256 tool' timeout; do
+              'sha256 tool' cargo rustc timeout; do
             printf '%s\n' "$out" | grep -qE "^$label: +/" || {
               echo "resolved $label path was not printed:" >&2
               printf '%s\n' "$out" >&2; exit 1
@@ -1330,6 +1484,16 @@ jobs:
           grep -qF 'resolve_tool shasum optional' scripts/demo.sh
           grep -qF 'resolve_tool timeout optional' scripts/demo.sh
           grep -qF 'resolve_tool gtimeout optional' scripts/demo.sh
+          # Cargo and rustc run the build under the CLI from the
+          # same PATH, so they are resolved and printed before
+          # the version check and the build, and git, the C
+          # compiler, and wasm-opt are resolved and printed
+          # when present.
+          grep -qF 'CARGO_BIN=$(resolve_tool cargo)' scripts/demo.sh
+          grep -qF 'RUSTC_BIN=$(resolve_tool rustc)' scripts/demo.sh
+          grep -qF 'resolve_tool git optional' scripts/demo.sh
+          grep -qF 'resolve_tool cc optional' scripts/demo.sh
+          grep -qF 'resolve_tool wasm-opt optional' scripts/demo.sh
           grep -qF 'unset TMPDIR GLOBIGNORE' scripts/demo.sh
           grep -qF 'LC_ALL=C' scripts/demo.sh
           # The documented clean invocation and the in-script
@@ -1351,6 +1515,14 @@ jobs:
           grep -qF 'set +o posix' scripts/demo.sh
           printf '%s\n' "$out" | grep -qF "Stellar CLI version: stellar 30.1.0" || {
             echo "CLI version line was not printed:" >&2
+            printf '%s\n' "$out" >&2; exit 1
+          }
+          printf '%s\n' "$out" | grep -qF "invoke ok" || {
+            echo "cleaned invoke output lost its text:" >&2
+            printf '%s\n' "$out" >&2; exit 1
+          }
+          printf '%s\n' "$out" | grep -qF "resolve ok" || {
+            echo "cleaned resolve output lost its text:" >&2
             printf '%s\n' "$out" >&2; exit 1
           }
           printf '%s\n' "$out" | grep -qF "fake build stdout" || {
@@ -1382,7 +1554,7 @@ jobs:
               '\363\240\201\277' '\357\277\271' '\357\277\273' \
               '\342\201\252' '\342\201\257' '\341\240\216' \
               '\315\217' '\357\270\200' '\357\270\217' \
-              '\363\240\204\200' '\363\240\207\257'; do
+              '\363\240\204\200' '\363\240\207\257' '\177' '\302\233' '\342\200\252' '\342\200\253' '\342\200\254' '\342\200\255' '\342\201\241' '\342\201\242' '\342\201\243' '\342\201\244' '\342\201\246' '\342\201\247' '\342\201\250' '\342\201\251' '\341\205\237' '\341\205\240' '\343\205\244' '\357\276\240'; do
             if printf '%s' "$out" | grep -q "$(printf "$seq")"; then
               echo "bidi, C1, or invisible sequence $seq reached the output" >&2
               exit 1
@@ -1696,7 +1868,7 @@ jobs:
               '\363\240\201\277' '\357\277\271' '\357\277\273' \
               '\342\201\252' '\342\201\257' '\341\240\216' \
               '\315\217' '\357\270\200' '\357\270\217' \
-              '\363\240\204\200' '\363\240\207\257'; do
+              '\363\240\204\200' '\363\240\207\257' '\177' '\302\233' '\342\200\252' '\342\200\253' '\342\200\254' '\342\200\255' '\342\201\241' '\342\201\242' '\342\201\243' '\342\201\244' '\342\201\246' '\342\201\247' '\342\201\250' '\342\201\251' '\341\205\237' '\341\205\240' '\343\205\244' '\357\276\240'; do
             if printf '%s' "$out" | grep -q "$(printf "$seq")"; then
               echo "failing build: sequence $seq reached the output" >&2
               exit 1

@@ -642,6 +642,18 @@
       const tokenEntries = await server.getLedgerEntries(tokenKey);
       if (seq !== lookupSeq) return;
       checkLedger(tokenEntries.latestLedger, sim.latestLedger);
+      // An empty entry list for the token means the same thing
+      // it means for the job contract above: the token is not
+      // there, or its storage has archived. Retrying will not
+      // change that, so it gets the not-found message, not the
+      // try-again one the unidentified cases below keep.
+      if (tokenEntries?.entries?.length === 0) {
+        throw refused(
+          "Refused: that token contract was not found on testnet, " +
+          "or its storage has archived and needs a restore before " +
+          "its balance can be trusted.",
+        );
+      }
       const tokenExe = instanceExecutable(tokenEntries, tokenKey);
       // Three cases, named as they are. Anything else, a missing
       // instance entry or an executable kind this page does not
@@ -784,7 +796,13 @@
   // HTML so it cannot be pressed before this script attaches, and
   // is enabled here.
   clearTimeout(window.__tahapPayLoadTimer);
-  if (result.textContent.includes("have not finished loading yet")) {
+  // The static loading text from the HTML, and the boot timer
+  // message that replaces it on a slow load, both come down
+  // once the page works. The loading text is what a reader sees
+  // for the first seconds and what stays on screen, announced
+  // through the live region, if the scripts never load at all.
+  if (result.textContent.includes("have not finished loading yet") ||
+      result.textContent.includes("Loading the job lookup")) {
     result.replaceChildren();
   }
   button.disabled = false;

@@ -33,14 +33,16 @@ import { join, sep } from "node:path";
 // bidi marks, overrides, and isolates, and the invisible
 // characters that can reshape or hide text without showing:
 // line and paragraph separators, zero-width characters, the
-// word joiner, the soft hyphen, the byte order mark, tag
-// characters, interlinear annotation marks, the deprecated
-// format characters, the Mongolian vowel separator, the
-// combining grapheme joiner, and variation selectors, before
-// anything untrusted is printed.
+// word joiner and the invisible operators beside it, the soft
+// hyphen, the byte order mark, tag characters, interlinear
+// annotation marks, the deprecated format characters, the
+// Mongolian vowel separator, the combining grapheme joiner,
+// variation selectors, and the filler characters that render
+// as blank space while carrying no text, before anything
+// untrusted is printed.
 function cleanForTerminal(text) {
   return String(text).replace(
-    /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u034f\u061c\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060\u2066-\u206f\ufe00-\ufe0f\ufeff\ufff9-\ufffb\u{E0001}\u{E0020}-\u{E007F}\u{E0100}-\u{E01EF}]/gu,
+    /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb\u{E0001}\u{E0020}-\u{E007F}\u{E0100}-\u{E01EF}]/gu,
     "",
   );
 }
@@ -244,8 +246,54 @@ const server = new rpc.Server(RPC_URL, {
 // redirect would hand the requests, and the answers this script
 // signs against, to a different server, so the SDK client is told
 // to follow none. SDK 17.5.0 honours maxRedirects through the
-// client defaults.
+// client defaults. The response size is capped through the same
+// defaults: every answer this demo reads is a ledger entry, a
+// simulation, or one small transaction record, all far below a
+// megabyte, so a server streaming more than that is not answering
+// the question that was asked and the client stops reading
+// instead of buffering whatever arrives.
 server.httpClient.defaults.maxRedirects = 0;
+server.httpClient.defaults.maxContentLength = 1_000_000;
+
+// Horizon answers get the same bound, read a chunk at a time so
+// an oversized body is refused while it is still arriving, not
+// after it has been buffered whole and handed to the JSON parser.
+async function readJsonCapped(res, label) {
+  const reader = res.body?.getReader();
+  if (!reader) throw new Error(`${label} answer carried no body to read`);
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > 1_000_000) {
+      await reader.cancel().catch(() => {});
+      throw new Error(`${label} answer is larger than this demo will read`);
+    }
+    chunks.push(value);
+  }
+  const body = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return JSON.parse(new TextDecoder().decode(body));
+}
+
+// Bodies this demo does not read, friendbot answers and Horizon
+// answers it is about to refuse or retry, are cancelled rather
+// than left streaming. A server that never finishes such a body
+// must not hold the demo open or keep feeding it bytes nobody
+// asked for.
+async function discardBody(res) {
+  try {
+    await res.body?.cancel();
+  } catch {
+    // The connection is already gone; there is nothing to drain.
+  }
+}
 
 const payer = Keypair.random();
 const freelancer = Keypair.random();
@@ -255,7 +303,9 @@ async function fundFromFriendbot(keypair) {
     `https://friendbot.stellar.org/?addr=${keypair.publicKey()}`,
     { signal: AbortSignal.timeout(15000), redirect: "error" },
   );
-  if (!res.ok) throw new Error(`friendbot failed for ${keypair.publicKey()}`);
+  const ok = res.ok;
+  await discardBody(res);
+  if (!ok) throw new Error(`friendbot failed for ${keypair.publicKey()}`);
 }
 
 // The exact contract call this script asked for, taken from the
@@ -461,8 +511,12 @@ async function send(tx, signers) {
       signal: AbortSignal.timeout(15000),
       redirect: "error",
     });
-    if (!res.ok) throw new Error("Horizon latest ledger check failed");
-    const horizonLatest = (await res.json())._embedded.records[0];
+    if (!res.ok) {
+      await discardBody(res);
+      throw new Error("Horizon latest ledger check failed");
+    }
+    const horizonLatest =
+      (await readJsonCapped(res, "Horizon latest ledger"))._embedded.records[0];
     // Both sequences must be safe integers before they are compared.
     // A missing or non-numeric sequence would make the difference
     // NaN, and NaN compares false against everything, so the check
@@ -599,8 +653,11 @@ async function send(tx, signers) {
       `https://horizon-testnet.stellar.org/transactions/${expectedHash}`,
       { signal: AbortSignal.timeout(15000), redirect: "error" },
     );
-    if (res.ok) horizon = await res.json();
-    else await new Promise((resolve) => setTimeout(resolve, 1000));
+    if (res.ok) horizon = await readJsonCapped(res, "Horizon transaction");
+    else {
+      await discardBody(res);
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
   }
   if (!horizon || horizon.successful !== true || horizon.envelope_xdr !== envelopeB64) {
     throw new Error(`Horizon does not confirm transaction ${expectedHash}`);

@@ -175,6 +175,23 @@ fi
 if [ -z "$TIMEOUT_BIN" ]; then
   echo "no timeout command found; CLI calls run without a time limit" >&2
 fi
+# The contract build runs cargo and rustc under the Stellar CLI,
+# found by name on this same PATH. They are resolved and printed
+# here, before the version check and the build, so which compiler
+# the build will use is part of the record instead of a surprise
+# inside the CLI. Git, the C compiler, and wasm-opt can also be
+# reached by a build, cargo fetching and build scripts included;
+# when they are present they are resolved and printed too, and
+# when they are absent the build simply has none to reach.
+CARGO_BIN=$(resolve_tool cargo)
+RUSTC_BIN=$(resolve_tool rustc)
+GIT_BIN=
+CC_BIN=
+WASM_OPT_BIN=
+if path=$(resolve_tool git optional); then GIT_BIN=$path; fi
+if path=$(resolve_tool cc optional); then CC_BIN=$path; fi
+if path=$(resolve_tool wasm-opt optional); then WASM_OPT_BIN=$path; fi
+unset path
 # Nothing untrusted is echoed raw, resolved paths included.
 # Anything the CLI or the RPC behind it prints, and any path a
 # planted directory name carries, could hold terminal control
@@ -184,11 +201,13 @@ fi
 # C1 controls, the bidi marks, overrides, and isolates, and the
 # invisible characters that reshape or hide text without
 # showing: line and paragraph separators, zero-width
-# characters, the word joiner, the soft hyphen, the byte
-# order mark, tag characters, interlinear annotation marks,
-# the deprecated format characters, the Mongolian vowel
-# separator, the combining grapheme joiner, and variation
-# selectors. Those arrive as multi-byte UTF-8 sequences a
+# characters, the word joiner and the invisible operators
+# beside it, the soft hyphen, the byte order mark, tag
+# characters, interlinear annotation marks, the deprecated
+# format characters, the Mongolian vowel separator, the
+# combining grapheme joiner, variation selectors, and the
+# filler characters that render as blank space while carrying
+# no text. Those arrive as multi-byte UTF-8 sequences a
 # byte-wise tr cannot name, so the filtering goes through
 # Python 3, which this script already needs. Bytes that are
 # not valid UTF-8 pass through unchanged. Values the script
@@ -203,9 +222,11 @@ kept = [
     or not (
         ord(c) < 0x20
         or 0x7F <= ord(c) <= 0x9F
-        or ord(c) in (0x00AD, 0x034F, 0x061C, 0x180E, 0x2060, 0xFEFF)
+        or ord(c) in (0x00AD, 0x034F, 0x061C, 0x115F, 0x1160,
+                      0x180E, 0x3164, 0xFEFF, 0xFFA0)
         or 0x200B <= ord(c) <= 0x200F
         or 0x2028 <= ord(c) <= 0x202E
+        or 0x2060 <= ord(c) <= 0x2064
         or 0x2066 <= ord(c) <= 0x206F
         or 0xFE00 <= ord(c) <= 0xFE0F
         or 0xFFF9 <= ord(c) <= 0xFFFB
@@ -233,8 +254,19 @@ print_clean "date:        $DATE_BIN"; echo
 print_clean "cut:         $CUT_BIN"; echo
 print_clean "cmp:         $CMP_BIN"; echo
 print_clean "sha256 tool: $SHA256_BIN"; echo
+print_clean "cargo:       $CARGO_BIN"; echo
+print_clean "rustc:       $RUSTC_BIN"; echo
 if [ -n "$TIMEOUT_BIN" ]; then
   print_clean "timeout:     $TIMEOUT_BIN"; echo
+fi
+if [ -n "$GIT_BIN" ]; then
+  print_clean "git:         $GIT_BIN"; echo
+fi
+if [ -n "$CC_BIN" ]; then
+  print_clean "cc:          $CC_BIN"; echo
+fi
+if [ -n "$WASM_OPT_BIN" ]; then
+  print_clean "wasm-opt:    $WASM_OPT_BIN"; echo
 fi
 # A BASH_FUNC_ entry whose name is not a valid function name is
 # not imported as a function, so the check at the top cannot see

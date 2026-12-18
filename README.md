@@ -167,7 +167,12 @@ Node itself or steer which libraries it loads before the script
 starts. Redirects
 are refused too: the demo's own Horizon and friendbot
 requests and its RPC client follow none, so the servers it
-names are the servers that answer. Proxy variables are allowed
+names are the servers that answer. Response bodies are bounded
+the same way: RPC and Horizon answers over a megabyte are
+refused while they are still arriving, and friendbot answers
+and Horizon answers the demo is about to refuse or retry are
+cancelled unread, so a server streaming without end cannot
+hold the demo open. Proxy variables are allowed
 in general: for the https services the demo talks to, a proxy only
 opens a CONNECT tunnel and the TLS session runs end to end through
 it, so the proxy cannot read or forge the answers. The exception
@@ -187,7 +192,8 @@ env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$HOME" bash scripts/demo.sh
 ```
 
 Run it exactly like that, adjusting only the `PATH` directories
-to where the Stellar CLI and Python 3 actually live. The empty
+to where the Stellar CLI, Python 3, cargo, and rustc actually
+live. The empty
 environment matters, and only `PATH` and `HOME` are passed in,
 because those are the two things the script legitimately
 needs from the calling shell: `PATH` to find the programs it
@@ -219,7 +225,11 @@ by construction. The script refuses a `PATH` with a relative
 or empty entry, resolves every program it runs, the hash and
 time limit tools included, to an absolute path before doing
 anything else, and prints all of the resolved paths so they
-can be checked.
+can be checked. Cargo and rustc, which the contract build runs
+under the Stellar CLI from the same `PATH`, are resolved and
+printed with them before the version check and the build, and
+git, the C compiler, and wasm-opt are resolved and printed
+when they are present, since a build can reach those too.
 
 The shell demo needs Stellar CLI 30.1.0, the version the recorded
 run used, and Python 3, which it uses to read the passwd entry and
@@ -272,14 +282,14 @@ wasm hash does not match the published pin.
 
 A run from 18 December 2026, if you would rather inspect than deploy:
 
-- Contract: `CBVMZZCNS3Y2N7IGFWYQPJ3ABO4XMIPLDM6FBX56YRD2Y6TIAH76DQLK`
-- Deploy: `04b869b89e6a925e4ac008ba0e0655011407b928f13010cfec55167987a49b9a`
-- Fund: `011cb4569a8fa3a36f72a9ff887447f67c2ab183bcd7f0c29a9e38454c9f10f3`
-- Submit milestone 1: `040f4c9e8100fe3dee50c9d182008308dcf983ab52819894cb3503c916faef5e`
-- Approve milestone 1: `425e8b098968a6235bba36f102897170127ede805558268569fde3567dd68a5d`
-- Submit milestone 2: `9f64f4a890b93702986dbbf6ef233c9d9643a45dafe6b9a8c004c36d2556d57e`
-- Dispute milestone 2: `0ddf6e5641d95fe7104eceecb47dc8dafe868ec610df0248c4cf2dff54f4f418`
-- Resolve 60/40: `378c3b79af5aec148bd379f3cb0085402445cf70c73148bdb8dd842f7ed8287d`
+- Contract: `CDS5CJGVWME4ZHM2YNIKSPJ5W3VZWJLUHUXAVBXUL45IXYTITCCXK33Q`
+- Deploy: `0284b8c6431d4993428fdaedf213cf085f0f71f978b11d8455629d943b3b7010`
+- Fund: `a1d758bea68d888ef36152f506f554db448e2a34b05d0757562fdb9d0575e13c`
+- Submit milestone 1: `c002cb138d9871525c5be9db1985523a5a2136eb31b1bbe034679780df7daa30`
+- Approve milestone 1: `92255635164a3f96c6e4b38a741d19d8c54f4c8d0e06bd1b75842580a389b587`
+- Submit milestone 2: `80656886a3f73c0394b65f268385e6341c9cb1dd1310bc914231fc65467be14a`
+- Dispute milestone 2: `31ce11867435e6195e86eee4216c5f1b97262c431a97bea7bd3f5d0496a7d38c`
+- Resolve 60/40: `11ec104594917036804a794e0d47b91dfcfcb2a1df7303a004cc97e00391b350`
 
 Contract wasm hash: `0c4eaa56dea78a701a7874f9ef7a73e2700d91416bf298a201006f278b3f9c08`. The web page refuses to
 render a job whose contract code does not match this hash.
