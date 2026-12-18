@@ -34,7 +34,7 @@ no indexer.
 ## It runs
 
 Testnet contract:
-CDJRUCHGRJ52VCSQZOQIGPCWFQJIFREOVHVIEC7VQRWOEZEJWSW7MVJ4
+CDXW4TBMCK2SO5JCLEIYNAK77XTC3VTBCCJOWMAQRD7PNRU2OIUFSQHR
 
 That job funded 10 XLM across two milestones. The first was submitted
 and approved. The second was submitted, disputed, and settled 60/40

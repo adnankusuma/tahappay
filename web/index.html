@@ -47,7 +47,7 @@
   .lookup input {
     flex: 1 1 320px;
     font-family: ui-monospace, Menlo, monospace;
-    font-size: 14px;
+    font-size: 16px;
     padding: 10px 12px;
     border: 1px solid var(--accent);
     border-radius: 8px;
@@ -83,6 +83,16 @@
   .state.disputed { color: var(--warn); }
   footer { margin-top: 56px; font-size: 14px; color: #5a655e; }
   a { color: var(--accent); }
+  @media print {
+    .lookup button {
+      background: #fff;
+      color: #14201a;
+      border: 2px solid #14201a;
+    }
+  }
+  @media (forced-colors: active) {
+    .lookup button { border: 2px solid ButtonText; }
+  }
 </style>
 </head>
 <body>
@@ -107,7 +117,7 @@
   <div class="lookup">
     <label for="contract-id">Contract id (testnet)</label>
     <div class="row">
-      <input id="contract-id" placeholder="C..." value="CDJRUCHGRJ52VCSQZOQIGPCWFQJIFREOVHVIEC7VQRWOEZEJWSW7MVJ4" autocomplete="off" spellcheck="false">
+      <input id="contract-id" placeholder="C..." value="CDXW4TBMCK2SO5JCLEIYNAK77XTC3VTBCCJOWMAQRD7PNRU2OIUFSQHR" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false">
       <button id="lookup-button" type="button" disabled>Read job</button>
     </div>
     <div id="result" aria-live="polite"><p>Loading the job lookup. If this message stays, JavaScript may be turned off or the page scripts did not load; turn JavaScript on, or reload the page to try again.</p></div>
@@ -128,8 +138,9 @@
     Built for Stellar Hacks: Full Orbit. Testnet only, not audited, do
     not put real money in it yet. Reads go to
     https://soroban-testnet.stellar.org and only jobs whose contract
-    code matches the published TahapPay wasm hash are rendered. The
-    prefilled contract id is the recorded demo job.
+    code matches the published TahapPay wasm hash are rendered.
+    <span id="footer-note">The prefilled contract id is the
+    recorded demo job.</span>
   </footer>
 </main>
 

@@ -286,19 +286,23 @@ is the same comparison CI makes and stops a `path` key in that
 file pointing rustup at a planted toolchain, or when the built
 wasm hash does not match the published pin. CLI output is
 capped at 1000000 bytes a call, stdout and stderr each, the
-same bound the JavaScript demo puts on response bodies;
-passing it fails the run instead of truncating the answer.
+same bound the JavaScript demo puts on response bodies. The
+cap is enforced while the CLI runs, through capped pipes and,
+outside the contract build, a file size limit in the CLI
+subshell, so an oversized answer never fills the disk before
+it is refused; passing the cap fails the run instead of
+truncating the answer.
 
 A run from 18 December 2026, if you would rather inspect than deploy:
 
-- Contract: `CDJRUCHGRJ52VCSQZOQIGPCWFQJIFREOVHVIEC7VQRWOEZEJWSW7MVJ4`
-- Deploy: `50fc8749724473c081a2899b8ee05d6850503890fbe815a7086e32b51f4548a3`
-- Fund: `d12421f4dd4bf48deea356d473123e9562d4367574cc815df5f0d8af3bf8ebca`
-- Submit milestone 1: `98c3431bcab02b6ced3b90274698f22f0660d5a4650e16affbcad4d4955d6315`
-- Approve milestone 1: `78fdd43668e4c599aa4364e68306d2810db205933a1ea0bbfc48b67dc2f62f6b`
-- Submit milestone 2: `9badde0956cf14eb97f306c532b668e66374396757435c4f7614be955dd0365b`
-- Dispute milestone 2: `516e4b6981d1ff9e95fa722c746db5f215c57bdc51a58ad6f1f4224e16c2e432`
-- Resolve 60/40: `4327067b65574e20d25b063b7d92e303cec4e99492f448af8178e28c8d3f1d10`
+- Contract: `CDXW4TBMCK2SO5JCLEIYNAK77XTC3VTBCCJOWMAQRD7PNRU2OIUFSQHR`
+- Deploy: `b8abcb0eb63be62451545c56532afb4ab572ac01c5ccbc3614eb7a70c863c37c`
+- Fund: `ab8311e7c00bd73a6db629192b08455d09516b0b68dca2bafcf2b8dbc2ffec7e`
+- Submit milestone 1: `33d205a37c887c533390ba93cc2b3ed5cdc84bfa89ce5a6c3eeeeeb5cfbb73e1`
+- Approve milestone 1: `7983e0e067d2012084809b2d70f7b0d2b2d24a0a92ba1ec08f22846d959a0e94`
+- Submit milestone 2: `624ccf12be87c13cc896be6924abdc541996f03056598a9b21fe04bca8f6efd0`
+- Dispute milestone 2: `2fa4d409223193038a8c9c24a031007b96a3ad0f0f69f0cf2092f97af636d5e4`
+- Resolve 60/40: `729cee44dc375ea2ce761855790c52ba81c0b429979e340df64750352c064341`
 
 Contract wasm hash: `0c4eaa56dea78a701a7874f9ef7a73e2700d91416bf298a201006f278b3f9c08`. The web page refuses to
 render a job whose contract code does not match this hash.

@@ -828,8 +828,22 @@
   button.disabled = false;
 
   // Allow links like index.html?contract=C... from the demo output.
+  // The footer sentence in the static page names the prefilled
+  // contract id as the recorded demo job, which stops being
+  // true when a link carries a different id, so the note is
+  // corrected here before the lookup starts. A link carrying
+  // the demo id itself, and a visit with no parameter, leave
+  // the static sentence as it stands.
   const fromUrl = new URLSearchParams(location.search).get("contract");
   if (fromUrl) {
+    if (fromUrl.trim() !== input.value.trim()) {
+      const footerNote = document.getElementById("footer-note");
+      if (footerNote) {
+        footerNote.textContent =
+          "The contract id came from the link, replacing the " +
+          "recorded demo job that is normally prefilled.";
+      }
+    }
     input.value = fromUrl;
     lookup();
   }

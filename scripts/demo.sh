@@ -152,6 +152,9 @@ RM_BIN=$(resolve_tool rm)
 DATE_BIN=$(resolve_tool date)
 CUT_BIN=$(resolve_tool cut)
 CMP_BIN=$(resolve_tool cmp)
+HEAD_BIN=$(resolve_tool head)
+MKFIFO_BIN=$(resolve_tool mkfifo)
+SLEEP_BIN=$(resolve_tool sleep)
 # The hash and time limit tools go through the same resolution
 # as everything else: an absolute executable path or a refusal,
 # never a name the shell looks up again later. Either spelling
@@ -280,6 +283,9 @@ print_clean "rm:          $RM_BIN"; echo
 print_clean "date:        $DATE_BIN"; echo
 print_clean "cut:         $CUT_BIN"; echo
 print_clean "cmp:         $CMP_BIN"; echo
+print_clean "head:        $HEAD_BIN"; echo
+print_clean "mkfifo:      $MKFIFO_BIN"; echo
+print_clean "sleep:       $SLEEP_BIN"; echo
 print_clean "sha256 tool: $SHA256_BIN"; echo
 print_clean "cargo:       $CARGO_BIN"; echo
 print_clean "rustc:       $RUSTC_BIN"; echo
@@ -472,36 +478,100 @@ sha256() {
 # JavaScript demo puts on response bodies. Every answer this
 # script reads is an address, a job record, or build output,
 # all far below that; a CLI or RPC streaming more is not
-# answering the question that was asked. Output goes to files
-# first and is measured before any of it reaches a shell
-# variable or the terminal, so an oversized answer is never
-# buffered whole in memory, and passing the cap fails the run
-# outright instead of truncating quietly and carrying on with
-# half an answer. Stderr is then streamed through the cleaner
-# a chunk at a time under the same cap.
+# answering the question that was asked. The cap is enforced
+# while the CLI runs, not measured after it exits: each stream
+# goes through a pipe whose reader keeps at most one byte past
+# the cap, so the temporary file never grows past that however
+# much the CLI writes, and a writer that keeps going meets a
+# closed pipe instead of filling the disk. Measuring after the
+# fact would protect memory and the terminal but not the disk.
+# One byte past the cap is kept so the size check below can
+# tell an answer exactly at the cap, which passes, from one
+# over it, which fails the run outright with the limit named
+# instead of truncating quietly and carrying on with half an
+# answer. That check runs before the CLI status is returned,
+# so a CLI that dies on the closed pipe, or that truncates its
+# own answer and exits zero, is still refused by name. Stderr
+# is then streamed through the cleaner a chunk at a time under
+# the same cap.
+#
+# Every call except the contract build also runs under a file
+# size limit in its own subshell. The limit counts 1024 byte
+# blocks, so 977 blocks is 1000448 bytes: an answer at the cap
+# passes, growth stops just past it, and the size check still
+# names the limit when the CLI dies on SIGXFSZ or ignores it
+# and exits zero with a truncated file. The build is the one
+# exception, because the compiler legitimately writes artifact
+# files far larger than the output cap and a file size limit
+# cannot tell those apart from the answer streams. Build
+# stdout and stderr still go through the capped pipes above,
+# so the answer files stay bounded there too.
 OUTPUT_LIMIT=1000000
 run_stellar() {
   local limit="$1"; shift
-  local out_file err_file status sizes out_size err_size
-  out_file=$("$MKTEMP_BIN")
-  err_file=$("$MKTEMP_BIN")
-  if [ -n "$TIMEOUT_BIN" ]; then
-    # -k sends KILL ten seconds after the TERM at the limit, so
-    # a CLI that ignores TERM still dies instead of hanging the
-    # demo past its own time limit.
-    if "$TIMEOUT_BIN" -k 10s "$limit" "$STELLAR_BIN" "$@" \
-        >"$out_file" 2>"$err_file"; then
+  local work_dir out_file err_file out_fifo err_fifo
+  local status sizes out_size err_size
+  local head_out_pid head_err_pid wait_rounds
+  work_dir=$("$MKTEMP_BIN" -d)
+  out_file="$work_dir/stdout"
+  err_file="$work_dir/stderr"
+  out_fifo="$work_dir/stdout.pipe"
+  err_fifo="$work_dir/stderr.pipe"
+  "$MKFIFO_BIN" "$out_fifo" "$err_fifo"
+  "$HEAD_BIN" -c $((OUTPUT_LIMIT + 1)) < "$out_fifo" > "$out_file" &
+  head_out_pid=$!
+  "$HEAD_BIN" -c $((OUTPUT_LIMIT + 1)) < "$err_fifo" > "$err_file" &
+  head_err_pid=$!
+  # -k sends KILL ten seconds after the TERM at the limit, so
+  # a CLI that ignores TERM still dies instead of hanging the
+  # demo past its own time limit.
+  if [ "${1:-}" = "contract" ] && [ "${2:-}" = "build" ]; then
+    if [ -n "$TIMEOUT_BIN" ]; then
+      if "$TIMEOUT_BIN" -k 10s "$limit" "$STELLAR_BIN" "$@" \
+          >"$out_fifo" 2>"$err_fifo"; then
+        status=0
+      else
+        status=$?
+      fi
+    else
+      if "$STELLAR_BIN" "$@" >"$out_fifo" 2>"$err_fifo"; then
+        status=0
+      else
+        status=$?
+      fi
+    fi
+  elif [ -n "$TIMEOUT_BIN" ]; then
+    if ( ulimit -f 977; exec "$TIMEOUT_BIN" -k 10s "$limit" \
+        "$STELLAR_BIN" "$@" ) >"$out_fifo" 2>"$err_fifo"; then
       status=0
     else
       status=$?
     fi
   else
-    if "$STELLAR_BIN" "$@" >"$out_file" 2>"$err_file"; then
+    if ( ulimit -f 977; exec "$STELLAR_BIN" "$@" ) \
+        >"$out_fifo" 2>"$err_fifo"; then
       status=0
     else
       status=$?
     fi
   fi
+  # The pipe readers finish when every writer closes the pipe.
+  # A process the CLI left behind holding stdout or stderr
+  # open must not hold this function open with it, so the wait
+  # is bounded and the readers are stopped after it. What they
+  # kept is already capped either way.
+  wait_rounds=0
+  while kill -0 "$head_out_pid" 2>/dev/null || \
+      kill -0 "$head_err_pid" 2>/dev/null; do
+    if [ "$wait_rounds" -ge 50 ]; then
+      kill "$head_out_pid" "$head_err_pid" 2>/dev/null || true
+      break
+    fi
+    "$SLEEP_BIN" 0.1
+    wait_rounds=$((wait_rounds + 1))
+  done
+  wait "$head_out_pid" 2>/dev/null || true
+  wait "$head_err_pid" 2>/dev/null || true
   sizes=$("$PYTHON3_BIN" -I -c \
     'import os, sys; print(os.path.getsize(sys.argv[1]), os.path.getsize(sys.argv[2]))' \
     "$out_file" "$err_file")
@@ -510,7 +580,7 @@ run_stellar() {
   if [ "$out_size" -gt "$OUTPUT_LIMIT" ] || \
      [ "$err_size" -gt "$OUTPUT_LIMIT" ]; then
     echo "CLI output is larger than the $OUTPUT_LIMIT byte limit this demo will read; refusing" >&2
-    "$RM_BIN" -f "$out_file" "$err_file"
+    "$RM_BIN" -rf "$work_dir"
     return 1
   fi
   if [ -s "$err_file" ]; then
@@ -518,7 +588,7 @@ run_stellar() {
     echo >&2
   fi
   "$CAT_BIN" "$out_file"
-  "$RM_BIN" -f "$out_file" "$err_file"
+  "$RM_BIN" -rf "$work_dir"
   return "$status"
 }
 
