@@ -127,26 +127,44 @@ node scripts/demo.mjs
 ```
 
 The JavaScript demo refuses some environment settings rather than
-run under them. It will not run with `NODE_EXTRA_CA_CERTS` set, or
-with `NODE_TLS_REJECT_UNAUTHORIZED` set to `0`, because a planted
-CA bundle or switched-off certificate checking would let whoever
-sits on the connection answer for both the RPC and Horizon and
-defeat the cross-checks between them. The same goes for
-`NODE_USE_SYSTEM_CA` set to anything but `0` or empty, and for
-`SSL_CERT_FILE`, `SSL_CERT_DIR`, `OPENSSL_CONF`, `OPENSSL_MODULES`,
-or `OPENSSL_ENGINES` set with any value, because each of those can
-change which certificates are trusted or load code into the TLS
-stack. It also refuses with
-`NODE_OPTIONS`, `NODE_PATH`, or `NODE_COMPILE_CACHE` set, with
-any value, because those can preload code, steer module
-resolution for the SDK dependencies, or hand back cached
-bytecode that is not what the SDK files on disk say; Node
-applies them before the script starts, so the refusal stops
-the demo signing under them rather than undoing them. Every
-dynamic loader variable is refused the same way, the whole
-`LD_` and `DYLD_` families by prefix and `GLIBC_TUNABLES` with
-them, because they can load code into Node itself or steer
-which libraries it loads before the script starts. Redirects
+run under them. Node reads a long list of `NODE_` variables
+before the script starts, and the list grows between releases,
+so the demo refuses every one of them except three, and those
+only at the values named here: `NODE_TLS_REJECT_UNAUTHORIZED`
+set to `1`, which leaves certificate checking on,
+`NODE_USE_SYSTEM_CA` set to `0` or empty, which does not switch
+the system CA store on, and `NODE_USE_ENV_PROXY` set to `1`,
+which makes fetch honour the proxy variables the paragraph
+below allows. Everything else is refused with any value,
+including `NODE_EXTRA_CA_CERTS`, `NODE_OPTIONS`, `NODE_PATH`,
+`NODE_COMPILE_CACHE`, `NODE_PRESERVE_SYMLINKS`, `NODE_ICU_DATA`,
+`NODE_V8_COVERAGE`, `NODE_REDIRECT_WARNINGS`, `NODE_DEBUG`,
+and `NODE_DEBUG_NATIVE`, because between
+them they can preload code, steer module resolution for the SDK
+dependencies, hand back cached bytecode that is not what the
+SDK files on disk say, change which certificates are trusted,
+route requests through a proxy, or turn on debug and coverage
+output. A planted CA bundle or switched-off certificate
+checking would let whoever sits on the connection answer for
+both the RPC and Horizon and defeat the cross-checks between
+them. `DEBUG` is refused with them, because the SDK HTTP stack
+reads it and prints request internals when it is set, and so
+are `SSL_CERT_FILE`, `SSL_CERT_DIR`, `OPENSSL_CONF`,
+`OPENSSL_MODULES`, and `OPENSSL_ENGINES` with any value, because
+each of those can change which certificates are trusted or load
+code into the TLS stack. Node applies all of these before the
+script starts, so the refusal stops the demo signing under them
+rather than undoing them. The SDK itself is loaded only after
+those refusals: the demo resolves `@stellar/stellar-sdk`
+without loading it, requires the answer to sit under this
+repo's own `node_modules`, and refuses to run if it resolves
+anywhere else, so a checkout where `npm ci` was never run
+cannot silently load an SDK left behind in a parent directory.
+Every dynamic loader variable is refused the same way, the
+whole `LD_` and `DYLD_` families by prefix and
+`GLIBC_TUNABLES` with them, because they can load code into
+Node itself or steer which libraries it loads before the script
+starts. Redirects
 are refused too: the demo's own Horizon and friendbot
 requests and its RPC client follow none, so the servers it
 names are the servers that answer. Proxy variables are allowed
@@ -165,15 +183,27 @@ identities named `payer` and `freelancer`:
 ```bash
 stellar keys generate payer --network testnet --fund
 stellar keys generate freelancer --network testnet --fund
-PATH=/usr/local/bin:/usr/bin:/bin bash scripts/demo.sh
+env -u SHELLOPTS -u BASHOPTS -u PS4 -u BASH_XTRACEFD -u ENV -u POSIXLY_CORRECT PATH=/usr/local/bin:/usr/bin:/bin bash scripts/demo.sh
 ```
 
-Run it with a clean `PATH` like that, adjusting the directories
-to where the Stellar CLI and Python 3 actually live. The script
-refuses a `PATH` with a relative or empty entry, resolves the
-programs it runs to absolute paths before doing anything else,
-and prints the Stellar CLI and Python 3 it resolved so they can
-be checked.
+Run it exactly like that, adjusting only the `PATH` directories
+to where the Stellar CLI and Python 3 actually live. The unset
+list matters: bash applies `SHELLOPTS` and `BASHOPTS` from the
+environment, and starts tracing with the `PS4` prompt and
+`BASH_XTRACEFD` descriptor it was handed, before the first line
+of the script runs, and the trace prompt is expanded for the
+first command as well. Code inside the script cannot undo that
+first trace expansion or options already applied to reading its
+opening lines, so the clean invocation is the real guard. The
+script also normalizes its shell options at the top, tracing
+off, posix mode and the pattern and glob options off, aliases
+and traps cleared, as a second layer for a run that skipped
+the clean invocation, but that layer starts one command late
+by construction. The script refuses a `PATH` with a relative
+or empty entry, resolves every program it runs, the hash and
+time limit tools included, to an absolute path before doing
+anything else, and prints all of the resolved paths so they
+can be checked.
 
 The shell demo needs Stellar CLI 30.1.0, the version the recorded
 run used, and Python 3, which it uses to read the passwd entry and
@@ -191,7 +221,9 @@ functions imported through the environment as `BASH_FUNC_...`
 entries, either of which could redefine the programs the
 script relies on before its first line runs. The script clears
 the rest of its environment before it does anything else:
-`CDPATH`, every `STELLAR_`, `CARGO_`, `RUST`, and `GIT_`
+`TMPDIR` and `GLOBIGNORE`, with the locale pinned to `LC_ALL=C`
+so pattern ranges and sorting mean the same thing on every
+machine, `CDPATH`, every `STELLAR_`, `CARGO_`, `RUST`, and `GIT_`
 variable by prefix (which covers
 `RUSTFLAGS`, `RUST_LOG`, the rustc wrappers, the cargo and
 rustup home and toolchain pointers, and the git config, hook,
@@ -212,19 +244,22 @@ when the passwd entry cannot be read, when `HOME` differs from
 the home directory in the passwd entry, because cargo, rustup,
 and the CLI cache still follow `HOME` even with the identities
 pinned, when the payer and freelancer identities resolve to the
-same account, or when the built wasm hash does not match the
-published pin.
+same account, when `rust-toolchain.toml` is missing or does not
+match the pinned channel and target list byte for byte, which
+is the same comparison CI makes and stops a `path` key in that
+file pointing rustup at a planted toolchain, or when the built
+wasm hash does not match the published pin.
 
 A run from 18 December 2026, if you would rather inspect than deploy:
 
-- Contract: `CA4FVBGZ7U3ZW5QTRGBSQMCTXW5QGF64IA6JYURIHK7BZWOGVKST7YUF`
-- Deploy: `f07e4ccca44a08801627c069a98bf1194db9983567ce2db0f7e6bfbe8e8d262c`
-- Fund: `f2d8984896defe039e2b68be3e3be27ddf9b1335c7012d12dcb4a2cbd8c4db43`
-- Submit milestone 1: `4364117511d07602dff1ef8bd5cfe88865aae1237195e774d52ca0d33aee4450`
-- Approve milestone 1: `0235a6196041a26ac232fbc0ecf94a447bc3a487f8aa2ca26fd401c66ca33d15`
-- Submit milestone 2: `460e2da660801af4ccff515b2dc6b180a3d3c8180da6dc3c13a92f5ccd92415c`
-- Dispute milestone 2: `53c9c84f7047ee02e237b64ff472b50f5e9afcc93b768ce90ab27fed8fb1e520`
-- Resolve 60/40: `03565c29b1cc280e87e59f5dcb1a205aa4405e9b8194ce1d982e65400909e169`
+- Contract: `CCIZ3MXJVF4LYY7DUE32NCEV57DSHDPPTA2XLQQ6BXWEUOFM4AWHZW3D`
+- Deploy: `654d8b61d1e8708a94062899596f92c4c9a821dd027a39ee0d80bffc4fa00a0b`
+- Fund: `dac8166c57fbd4d0dd412a860565072866d504cc03b7c480e4ddeb6f9304f48c`
+- Submit milestone 1: `3fe69b7660a333a6f851ccc33d25c9121a3f6a0bf5fc67bf734c6071dbf5dbf9`
+- Approve milestone 1: `97f4b9b4e8259f5d0b3bc5da29d99a2eff006f16cdc98690471b52042f28b70c`
+- Submit milestone 2: `ded54f81319acc352800abe09f90f1f37d956cb4e0ab5740704b2f2b1c65933e`
+- Dispute milestone 2: `eccbcfa1f5028e408308574edbcf8dc75d8e9499a3c832da961f4a729603c892`
+- Resolve 60/40: `24d7e5b3c3b387ba3db4b0a6929984953cd5757c0066eacca75f583d03f0eb3f`
 
 Contract wasm hash: `0c4eaa56dea78a701a7874f9ef7a73e2700d91416bf298a201006f278b3f9c08`. The web page refuses to
 render a job whose contract code does not match this hash.
@@ -334,9 +369,14 @@ python3 -m http.server --directory web 8000
   them against Horizon.
 - The shell demo refuses relative or empty `PATH` entries,
   `BASH_ENV`, and functions imported through the environment,
-  and prints the Stellar CLI and Python 3 it resolved, but the
-  absolute `PATH` directories are still the caller's choice:
-  run it with a clean `PATH` and check the printed paths.
+  and prints every program it resolved, but the absolute `PATH`
+  directories are still the caller's choice: run it with the
+  clean invocation above and check the printed paths. Shell
+  options handed in through `SHELLOPTS` and `BASHOPTS`, and a
+  trace prompt handed in through `PS4`, act before the first
+  line of the script, so only unsetting them in the calling
+  shell keeps them out entirely; the normalization at the top
+  of the script is a second layer, not a substitute.
 - The shell demo refuses to run when `HOME` differs from the
   passwd-entry home, which is a real limitation in containers and
   SSO setups where the two legitimately disagree.

@@ -6,9 +6,44 @@
 # transaction hash so each step can be checked on an explorer.
 #
 # Needs: stellar CLI, and two funded testnet identities named payer
-# and freelancer (see README). Run it with a clean PATH of absolute
-# directories; it prints the stellar and python3 it resolved.
+# and freelancer (see README). Run it the way the README shows,
+# with the shell steering variables unset and a clean PATH of
+# absolute directories; it prints every program it resolved.
+#
+# Bash applies SHELLOPTS and BASHOPTS from the environment, and
+# starts tracing with the PS4 prompt and BASH_XTRACEFD file
+# descriptor it was handed, before the first line here runs. The
+# trace prompt is expanded for the first command too, so code in
+# this script cannot undo that first expansion, and options
+# already applied have already shaped how the opening lines are
+# read. That is why the README invocation unsets SHELLOPTS,
+# BASHOPTS, PS4, BASH_XTRACEFD, ENV, and POSIXLY_CORRECT in the
+# calling shell. The lines below are the second layer, for a run
+# that skipped that: tracing off, the trace prompt and file
+# descriptor reset, posix mode and the pattern and glob options
+# that change what the script text means turned off, aliases and
+# traps cleared, and the field separator put back to the
+# default, before anything else executes.
+set +x
+unset BASH_XTRACEFD ENV POSIXLY_CORRECT
+PS4='+ '
+IFS=$' \t\n'
+shopt -u nocasematch nocaseglob extglob failglob nullglob dotglob \
+  globstar expand_aliases extdebug sourcepath promptvars direxpand \
+  autocd cdspell checkwinsize histappend cmdhist lithist 2>/dev/null || true
+unalias -a 2>/dev/null || true
+trap - DEBUG ERR EXIT RETURN
+set +a +b +C +f +h +H +k +m +t +v +B +E +P +T
+set +o posix
 set -euo pipefail
+# A planted TMPDIR would put the temporary files this script and
+# the CLI make in a directory somebody else chose, and
+# GLOBIGNORE would silently drop names from pathname expansion.
+# Neither gets a say. The locale is pinned so pattern ranges and
+# sorting mean the same thing on every machine.
+unset TMPDIR GLOBIGNORE
+LC_ALL=C
+export LC_ALL
 # BASH_ENV names a file bash sources before the first line here,
 # and functions imported through the environment as BASH_FUNC_...
 # entries are defined before it too. Either one could redefine
@@ -77,25 +112,26 @@ unset path_rest path_entry path_more
 # Resolve every program this script runs to an absolute path now,
 # before anything else executes, and use those paths from here
 # on. A later change of directory cannot then change which
-# program a name means, and the two that matter most, the CLI
-# that signs and the Python that checks the job terms, are
-# printed so they can be checked against what was expected.
+# program a name means, and every resolved path is printed so
+# the set can be checked against what was expected.
 resolve_tool() {
-  local name=$1 path
+  local name=$1 optional=${2:-} path
   if ! path=$(command -v "$name"); then
-    echo "could not find $name on PATH; refusing" >&2
-    exit 1
+    if [ -z "$optional" ]; then
+      echo "could not find $name on PATH; refusing" >&2
+    fi
+    return 1
   fi
   case $path in
     /*) ;;
     *)
-      echo "$name resolved to $path, not an absolute path; refusing" >&2
-      exit 1
+      printf '%s resolved to %q, not an absolute path; refusing\n' "$name" "$path" >&2
+      return 1
       ;;
   esac
   if [ ! -x "$path" ] || [ -d "$path" ]; then
-    echo "$name resolved to $path, which is not an executable file; refusing" >&2
-    exit 1
+    printf '%s resolved to %q, which is not an executable file; refusing\n' "$name" "$path" >&2
+    return 1
   fi
   printf '%s' "$path"
 }
@@ -108,9 +144,14 @@ CAT_BIN=$(resolve_tool cat)
 RM_BIN=$(resolve_tool rm)
 DATE_BIN=$(resolve_tool date)
 CUT_BIN=$(resolve_tool cut)
-if SHA256_BIN=$(command -v sha256sum) && [ -x "$SHA256_BIN" ]; then
+CMP_BIN=$(resolve_tool cmp)
+# The hash and time limit tools go through the same resolution
+# as everything else: an absolute executable path or a refusal,
+# never a name the shell looks up again later. Either spelling
+# of each is accepted, sha256sum or shasum, timeout or gtimeout.
+if SHA256_BIN=$(resolve_tool sha256sum optional); then
   SHA256_MODE=sum
-elif SHA256_BIN=$(command -v shasum) && [ -x "$SHA256_BIN" ]; then
+elif SHA256_BIN=$(resolve_tool shasum optional); then
   SHA256_MODE=shasum
 else
   echo "could not find sha256sum or shasum on PATH; refusing" >&2
@@ -119,19 +160,67 @@ fi
 # CLI calls get a time limit where the timeout command is
 # available, so a hung connection cannot hang the demo forever.
 # Where it is not available the demo still runs, and says so.
-TIMEOUT_BIN=
-for tool_name in timeout gtimeout; do
-  if tool_path=$(command -v "$tool_name") && [ -x "$tool_path" ]; then
-    TIMEOUT_BIN=$tool_path
-    break
+if ! TIMEOUT_BIN=$(resolve_tool timeout optional); then
+  if ! TIMEOUT_BIN=$(resolve_tool gtimeout optional); then
+    TIMEOUT_BIN=
   fi
-done
-unset tool_name tool_path
+fi
 if [ -z "$TIMEOUT_BIN" ]; then
   echo "no timeout command found; CLI calls run without a time limit" >&2
 fi
-echo "Stellar CLI: $STELLAR_BIN"
-echo "Python 3:    $PYTHON3_BIN"
+# Nothing untrusted is echoed raw, resolved paths included.
+# Anything the CLI or the RPC behind it prints, and any path a
+# planted directory name carries, could hold terminal control
+# sequences, so control characters other than tab and newline
+# are stripped before printing, carriage return included
+# because it overwrites the line just printed. That covers the
+# C1 controls, the bidi marks, overrides, and isolates, and the
+# invisible characters that reshape or hide text without
+# showing: line and paragraph separators, zero-width
+# characters, the word joiner, the soft hyphen, and the byte
+# order mark. Those arrive as multi-byte UTF-8 sequences a
+# byte-wise tr cannot name, so the filtering goes through
+# Python 3, which this script already needs. Bytes that are
+# not valid UTF-8 pass through unchanged. Values the script
+# acts on are shape-checked separately.
+print_clean() {
+  printf '%s' "$1" | "$PYTHON3_BIN" -I -c '
+import sys
+data = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
+kept = [
+    c for c in data
+    if c in "\t\n"
+    or not (
+        ord(c) < 0x20
+        or 0x7F <= ord(c) <= 0x9F
+        or ord(c) in (0x00AD, 0x061C, 0x2060, 0xFEFF)
+        or 0x200B <= ord(c) <= 0x200F
+        or 0x2028 <= ord(c) <= 0x202E
+        or 0x2066 <= ord(c) <= 0x2069
+    )
+]
+sys.stdout.buffer.write("".join(kept).encode("utf-8", "surrogateescape"))
+'
+}
+
+# Every resolved program is printed, cleaned, so the whole set
+# can be checked against what was expected, not just the CLI
+# and Python. The absolute PATH directories are the caller's
+# choice; this list is where that choice becomes visible.
+print_clean "Stellar CLI: $STELLAR_BIN"; echo
+print_clean "Python 3:    $PYTHON3_BIN"; echo
+print_clean "env:         $ENV_BIN"; echo
+print_clean "sed:         $SED_BIN"; echo
+print_clean "mktemp:      $MKTEMP_BIN"; echo
+print_clean "cat:         $CAT_BIN"; echo
+print_clean "rm:          $RM_BIN"; echo
+print_clean "date:        $DATE_BIN"; echo
+print_clean "cut:         $CUT_BIN"; echo
+print_clean "cmp:         $CMP_BIN"; echo
+print_clean "sha256 tool: $SHA256_BIN"; echo
+if [ -n "$TIMEOUT_BIN" ]; then
+  print_clean "timeout:     $TIMEOUT_BIN"; echo
+fi
 # A BASH_FUNC_ entry whose name is not a valid function name is
 # not imported as a function, so the check at the top cannot see
 # it. Look at the environment itself as well, now that env and
@@ -215,7 +304,8 @@ REPO_ROOT=$(pwd -P)
 dir="$REPO_ROOT"
 while :; do
   if [ -e "$dir/.env" ] || [ -L "$dir/.env" ]; then
-    echo "a .env file in $dir could redirect the CLI; refusing" >&2
+    print_clean "a .env file in $dir could redirect the CLI; refusing" >&2
+    echo >&2
     exit 1
   fi
   [ "$dir" = "/" ] && break
@@ -278,35 +368,6 @@ sha256() {
   fi
 }
 
-# CLI output is not echoed raw. Anything the CLI or the RPC behind
-# it prints could carry terminal control sequences, so control
-# characters other than tab and newline are stripped before
-# printing, carriage return included because it overwrites the
-# line just printed. That covers the C1 controls and the bidi
-# marks, overrides, and isolates, which arrive as multi-byte
-# UTF-8 sequences a byte-wise tr cannot name, so the filtering
-# goes through Python 3, which this script already needs. Bytes
-# that are not valid UTF-8 pass through unchanged. Values the
-# script acts on are shape-checked separately.
-print_clean() {
-  printf '%s' "$1" | "$PYTHON3_BIN" -I -c '
-import sys
-data = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
-kept = [
-    c for c in data
-    if c in "\t\n"
-    or not (
-        ord(c) < 0x20
-        or 0x7F <= ord(c) <= 0x9F
-        or ord(c) in (0x061C, 0x200E, 0x200F)
-        or 0x202A <= ord(c) <= 0x202E
-        or 0x2066 <= ord(c) <= 0x2069
-    )
-]
-sys.stdout.buffer.write("".join(kept).encode("utf-8", "surrogateescape"))
-'
-}
-
 # Run the CLI with a time limit, keep stdout for the caller, and
 # print stderr only after stripping control characters. Every
 # CLI call in this script goes through here, the contract build
@@ -344,6 +405,22 @@ run_stellar() {
 stellar_cli() {
   run_stellar 120 "$@"
 }
+
+# The toolchain file decides which compiler builds the contract.
+# A path key in it would point rustup at a planted toolchain,
+# and a drifted channel or target list would build with a
+# compiler nobody pinned, so the file must exist and match the
+# pinned contents byte for byte, the same comparison CI makes,
+# before the build or any CLI call.
+if [ ! -f rust-toolchain.toml ]; then
+  echo "rust-toolchain.toml is missing; refusing to build without the pinned toolchain" >&2
+  exit 1
+fi
+if ! printf '[toolchain]\nchannel = "1.100.1"\ntargets = ["wasm32v1-none"]\n' \
+    | "$CMP_BIN" -s - rust-toolchain.toml; then
+  echo "rust-toolchain.toml does not match the pinned toolchain; refusing" >&2
+  exit 1
+fi
 
 PAYER=$(stellar_cli keys address --config-dir "$CONFIG_DIR" "$PAYER_IDENTITY")
 FREELANCER=$(stellar_cli keys address --config-dir "$CONFIG_DIR" "$FREELANCER_IDENTITY")

@@ -479,7 +479,7 @@
       }
     }
     const readerNow = Math.floor(Date.now() / 1000);
-    if (closeTime < 1_400_000_000 || closeTime > readerNow + 5 * 366 * 86400) {
+    if (closeTime <= 1_400_000_000 || closeTime > readerNow + 5 * 366 * 86400) {
       return null;
     }
     return closeTime;
@@ -559,6 +559,15 @@
       checkLedger(instanceLedger, sim.latestLedger);
       const entryCount = entries?.entries?.length;
       if (entryCount === 0) {
+        // An empty entry list only means not found when the
+        // simulation agrees the contract is not there. Restore
+        // was handled above; a simulation that neither restored
+        // nor errored just read a live job, so the empty list
+        // came from a reading that does not match it, and the
+        // honest answer is a retry, not a missing contract.
+        if (!rpc.Api.isSimulationError(sim)) {
+          throw ledgerMoved();
+        }
         throw refused(
           "That contract was not found on testnet, or its storage " +
           "has archived and needs a restore before it can be read.",
@@ -703,6 +712,16 @@
       } else if (tokenExe?.type === "contractExecutableWasm" &&
           tokenExe.wasmHash?.value?.length === 32) {
         tokenKind = "a custom wasm token, which can report any balance it likes";
+      } else if (tokenExe?.type === "contractExecutableExternalRef") {
+        // An external reference executable is a real answer, not
+        // a missing or unreadable one, so retrying will not
+        // change it. It gets its own message instead of the
+        // try-again one below.
+        throw refused(
+          "Refused: that token uses an external reference executable, " +
+          "which this page does not support, so its balance cannot " +
+          "be trusted.",
+        );
       } else {
         throw refused(
           "Refused: the token contract could not be identified, so its " +

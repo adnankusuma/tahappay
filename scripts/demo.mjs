@@ -15,35 +15,29 @@
 
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import {
-  rpc,
-  StrKey,
-  Keypair,
-  Contract,
-  TransactionBuilder,
-  Networks,
-  BASE_FEE,
-  Operation,
-  Address,
-  xdr,
-  nativeToScVal,
-  scValToNative,
-  authorizeEntry,
-  Asset,
-  inspectAuthEntry,
-  hash,
-} from "@stellar/stellar-sdk";
+import { fileURLToPath } from "node:url";
+import { join, sep } from "node:path";
+
+// The Stellar SDK is not imported at the top. A static import
+// would load and run SDK code, from wherever module resolution
+// found it, before the environment refusals below could stop
+// anything. The refusals and the error handler come first, then
+// the SDK is resolved without loading it, checked to sit under
+// this repo's own node_modules, and only then imported.
 
 // Error text can carry words the RPC chose, and those words can
 // carry terminal control sequences or direction overrides that
 // rewrite what the person running the demo sees. Strip control
 // characters other than tab and newline, carriage return
-// included because it overwrites the line just printed, and the
-// bidi marks, overrides, and isolates, before anything
-// untrusted is printed.
+// included because it overwrites the line just printed, the
+// bidi marks, overrides, and isolates, and the invisible
+// characters that can reshape or hide text without showing:
+// line and paragraph separators, zero-width characters, the
+// word joiner, the soft hyphen, and the byte order mark,
+// before anything untrusted is printed.
 function cleanForTerminal(text) {
   return String(text).replace(
-    /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,
+    /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060\u2066-\u2069\ufeff]/g,
     "",
   );
 }
@@ -94,29 +88,63 @@ if (rpcUrl.protocol !== "https:" && !localRpc) {
 if (rpcUrl.username || rpcUrl.password) {
   throw new Error("RPC_URL must not carry credentials");
 }
-// Certificate checking is what keeps the RPC and Horizon answers
-// separate services instead of one party answering for both. A
-// planted CA bundle, or TLS verification switched off, would let
-// whoever sits on the connection forge either side, so both are
-// refused outright. Only the exact value 0 switches verification
-// off in Node; setting the variable to 1 leaves it on and is fine.
-if ("NODE_EXTRA_CA_CERTS" in process.env) {
-  throw new Error("refusing to run with NODE_EXTRA_CA_CERTS set; unset it and try again");
+// Node reads a long list of NODE_ variables before this script
+// starts, and the list grows between releases. They can preload
+// code (NODE_OPTIONS), steer module resolution (NODE_PATH,
+// NODE_PRESERVE_SYMLINKS), hand back cached bytecode that is not
+// what the SDK files on disk say (NODE_COMPILE_CACHE), change
+// which certificates are trusted (NODE_EXTRA_CA_CERTS,
+// NODE_USE_SYSTEM_CA, NODE_TLS_REJECT_UNAUTHORIZED), route
+// requests through a proxy (NODE_USE_ENV_PROXY), or turn on
+// debug and coverage output that writes files and prints module
+// internals (NODE_DEBUG, NODE_DEBUG_NATIVE, NODE_V8_COVERAGE,
+// NODE_REDIRECT_WARNINGS, NODE_ICU_DATA). Naming the dangerous
+// ones would miss the next one, so the rule runs the other way:
+// every NODE_ variable is refused except three, and those only
+// at the values named here. NODE_TLS_REJECT_UNAUTHORIZED set
+// to 1 leaves certificate checking on, which is what keeps the
+// RPC and Horizon answers separate services instead of one
+// party answering for both; a planted CA bundle or checking
+// switched off would let whoever sits on the connection forge
+// either side. NODE_USE_SYSTEM_CA set to 0 or empty does not
+// switch the system CA store on. NODE_USE_ENV_PROXY set to 1
+// makes fetch honour the proxy variables, which the proxy
+// paragraph below already allows for the https services here:
+// the proxy only opens a CONNECT tunnel and the TLS session
+// runs end to end through it. Any other value for it is
+// refused, and the plaintext local RPC case still refuses
+// proxy variables outright. Node has
+// already applied the rest by the time this runs, so the
+// refusal cannot undo a preload; it stops the demo signing
+// anything under settings it did not choose. DEBUG is refused
+// with them: the SDK HTTP stack reads it and prints request
+// internals when it is set.
+for (const name of Object.keys(process.env)) {
+  if (name === "NODE_TLS_REJECT_UNAUTHORIZED") {
+    if (process.env[name] !== "1") {
+      throw new Error(
+        "refusing to run with NODE_TLS_REJECT_UNAUTHORIZED set to anything but 1; unset it and try again",
+      );
+    }
+  } else if (name === "NODE_USE_SYSTEM_CA") {
+    if (process.env[name] !== "" && process.env[name] !== "0") {
+      throw new Error("refusing to run with NODE_USE_SYSTEM_CA set; unset it and try again");
+    }
+  } else if (name === "NODE_USE_ENV_PROXY") {
+    if (process.env[name] !== "1") {
+      throw new Error(
+        "refusing to run with NODE_USE_ENV_PROXY set to anything but 1; unset it and try again",
+      );
+    }
+  } else if (name.startsWith("NODE_") || name === "DEBUG") {
+    throw new Error(`refusing to run with ${name} set; unset it and try again`);
+  }
 }
-// The same planted-trust problem wears other names. A system CA
-// store switched on by NODE_USE_SYSTEM_CA, a CA file or directory
-// named by SSL_CERT_FILE or SSL_CERT_DIR, and an OpenSSL config,
-// module, or engine path can each change which certificates are
-// trusted or load code into the TLS stack, so they are refused
-// too. NODE_USE_SYSTEM_CA set to 0 or empty does not switch
-// anything on and is left alone; any other value is refused.
-if (
-  process.env.NODE_USE_SYSTEM_CA !== undefined &&
-  process.env.NODE_USE_SYSTEM_CA !== "" &&
-  process.env.NODE_USE_SYSTEM_CA !== "0"
-) {
-  throw new Error("refusing to run with NODE_USE_SYSTEM_CA set; unset it and try again");
-}
+// The same planted-trust problem wears names outside the NODE_
+// family. A CA file or directory named by SSL_CERT_FILE or
+// SSL_CERT_DIR, and an OpenSSL config, module, or engine path,
+// can each change which certificates are trusted or load code
+// into the TLS stack, so they are refused too.
 for (const name of [
   "SSL_CERT_FILE", "SSL_CERT_DIR",
   "OPENSSL_CONF", "OPENSSL_MODULES", "OPENSSL_ENGINES",
@@ -125,27 +153,9 @@ for (const name of [
     throw new Error(`refusing to run with ${name} set; unset it and try again`);
   }
 }
-// NODE_OPTIONS can preload code and change how Node itself runs,
-// and NODE_PATH can steer module resolution for the SDK
-// dependencies. Both are refused when present with any value.
-// Node has already applied them by the time this runs, so the
-// refusal cannot undo a preload; it stops the demo signing
-// anything under settings it did not choose.
-// NODE_COMPILE_CACHE points Node at a directory of cached
-// compiled modules. A planted cache could hand back bytecode
-// that is not what the SDK files on disk say, so it is refused
-// with the other two.
-for (const name of ["NODE_OPTIONS", "NODE_PATH", "NODE_COMPILE_CACHE"]) {
-  if (name in process.env) {
-    throw new Error(`refusing to run with ${name} set; unset it and try again`);
-  }
-}
-if (process.env.NODE_TLS_REJECT_UNAUTHORIZED === "0") {
-  throw new Error(
-    "refusing to run with NODE_TLS_REJECT_UNAUTHORIZED=0; unset it and try again",
-  );
-}
-// A proxy is not refused in general. For the https services this
+// A proxy is not refused in general, and NODE_USE_ENV_PROXY=1
+// above is what makes fetch honour the proxy variables. For
+// the https services this
 // script talks to, a proxy only opens a CONNECT tunnel and the
 // TLS session runs end to end through it, so the proxy cannot
 // read or forge the answers while certificate checking stays on.
@@ -163,6 +173,58 @@ if (rpcUrl.protocol === "http:" && localRpc) {
         `refusing to run with ${name} set and a plaintext local RPC_URL; unset it and try again`,
       );
     }
+  }
+}
+// Resolve the SDK without loading it, and require the answer to
+// sit under this repo's own node_modules. Plain resolution walks
+// up parent directories, so a checkout where npm ci was never
+// run, or node_modules was deleted, would silently load an SDK
+// planted or left behind in a parent directory, at whatever
+// version and with whatever code that copy carries. That is a
+// missing install, and it is reported as one.
+const repoRoot = fileURLToPath(new URL("../", import.meta.url));
+let sdkUrl;
+try {
+  sdkUrl = import.meta.resolve("@stellar/stellar-sdk");
+} catch {
+  throw new Error(
+    "refusing to run: @stellar/stellar-sdk is not installed under this " +
+      "repo's node_modules; run npm ci and try again",
+  );
+}
+const sdkPrefix =
+  join(repoRoot, "node_modules", "@stellar", "stellar-sdk") + sep;
+if (!fileURLToPath(sdkUrl).startsWith(sdkPrefix)) {
+  throw new Error(
+    "refusing to run: @stellar/stellar-sdk resolves outside this repo's " +
+      "node_modules; run npm ci and try again",
+  );
+}
+const {
+  rpc,
+  StrKey,
+  Keypair,
+  Contract,
+  TransactionBuilder,
+  Networks,
+  BASE_FEE,
+  Operation,
+  Address,
+  xdr,
+  nativeToScVal,
+  scValToNative,
+  authorizeEntry,
+  Asset,
+  inspectAuthEntry,
+  hash,
+} = await import(sdkUrl);
+for (const [name, value] of Object.entries({
+  rpc, StrKey, Keypair, Contract, TransactionBuilder, Networks,
+  BASE_FEE, Operation, Address, xdr, nativeToScVal, scValToNative,
+  authorizeEntry, Asset, inspectAuthEntry, hash,
+})) {
+  if (value === undefined || value === null) {
+    throw new Error(`refusing to run: the installed SDK has no ${name} export`);
   }
 }
 const PASSPHRASE = Networks.TESTNET;
@@ -321,21 +383,40 @@ function checkPrepared(tx, prepared) {
   if (BigInt(prepared.fee) > maxFee) {
     throw new Error(`refusing to sign: prepared fee ${prepared.fee} over cap`);
   }
-  const sorobanData = prepared.sorobanData ?? prepared._sorobanData;
-  if (sorobanData) {
-    const resources = sorobanData.resources();
-    const footprint = resources.footprint();
-    const footprintSize =
-      footprint.readOnly().length + footprint.readWrite().length;
-    if (
-      resources.instructions() > 400_000_000 ||
-      resources.readBytes() > 1_000_000 ||
-      resources.writeBytes() > 1_000_000 ||
-      footprintSize > 64 ||
-      sorobanData.archivedFootprintIndexes().length > 64
-    ) {
-      throw new Error("refusing to sign: prepared resources over ceiling");
-    }
+  // The declared resources ride in the envelope extension, not
+  // on a sorobanData property of the transaction object. Read
+  // them from the envelope the signature will cover, and refuse
+  // when they are missing or unreadable rather than skipping
+  // the ceiling: a prepared transaction without declared
+  // resources is not the transaction simulation produced.
+  const envelopeExt = prepared.toEnvelope()?.value?.tx?.ext;
+  const sorobanData =
+    envelopeExt?.type === "sorobanData" ? envelopeExt.value : null;
+  const resources = sorobanData?.resources;
+  const footprint = resources?.footprint;
+  const archived =
+    sorobanData?.ext?.value?.archivedSorobanEntries ??
+    sorobanData?.ext?.value?.archivedFootprintIndexes ??
+    [];
+  if (
+    !resources ||
+    !Number.isSafeInteger(resources.instructions) ||
+    !Number.isSafeInteger(resources.diskReadBytes) ||
+    !Number.isSafeInteger(resources.writeBytes) ||
+    !Array.isArray(footprint?.readOnly) ||
+    !Array.isArray(footprint?.readWrite) ||
+    !Array.isArray(archived)
+  ) {
+    throw new Error("refusing to sign: prepared resources unreadable");
+  }
+  if (
+    resources.instructions > 400_000_000 ||
+    resources.diskReadBytes > 1_000_000 ||
+    resources.writeBytes > 1_000_000 ||
+    footprint.readOnly.length + footprint.readWrite.length > 64 ||
+    archived.length > 64
+  ) {
+    throw new Error("refusing to sign: prepared resources over ceiling");
   }
   const beforeMax = tx.timeBounds?.maxTime ?? "0";
   const afterMax = prepared.timeBounds?.maxTime ?? "0";
@@ -759,15 +840,31 @@ await invoke(
 );
 
 const job = await invoke(contractId, payer, [payer], "get_job");
+// The whole job is checked against the terms this demo deployed,
+// not just the parties and amounts: the deadline and fund-by
+// time it set, the review window, and the proof hash each
+// milestone settled under, which must be the hash of the
+// delivery text submitted above. A job that settled the right
+// amounts under different terms or different deliveries is not
+// the job this demo ran.
+const deliveryHash = (text) =>
+  createHash("sha256").update(text).digest("hex");
+const proofHashOf = (milestone) =>
+  Buffer.from(milestone.proof_hash ?? []).toString("hex");
 if (
   job.payer !== payer.publicKey() ||
   job.freelancer !== freelancer.publicKey() ||
   job.token !== nativeToken.toString() ||
   BigInt(job.total) !== 100_000_000n ||
   job.funded !== true ||
+  BigInt(job.deadline) !== BigInt(deadline) ||
+  BigInt(job.fund_by) !== BigInt(deadline) ||
+  BigInt(job.review_window) !== 3600n ||
   job.milestones.length !== 2 ||
   BigInt(job.milestones[0].amount) !== 30_000_000n ||
-  BigInt(job.milestones[1].amount) !== 70_000_000n
+  BigInt(job.milestones[1].amount) !== 70_000_000n ||
+  proofHashOf(job.milestones[0]) !== deliveryHash("milestone one delivery") ||
+  proofHashOf(job.milestones[1]) !== deliveryHash("milestone two delivery")
 ) {
   throw new Error("final job fields do not match the demo terms");
 }
