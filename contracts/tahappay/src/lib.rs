@@ -26,6 +26,13 @@ const MAX_MILESTONES: u32 = 10;
 const MIN_REVIEW_WINDOW: u64 = 3600; // one hour floor, silence pays so shorter is unsafe
 const MAX_REVIEW_WINDOW: u64 = 30 * 24 * 60 * 60; // thirty days
 const MAX_JOB_DURATION: u64 = 5 * 365 * 24 * 60 * 60; // five years, guards unit typos
+// The all-zero payload is representable in both address forms: an
+// account whose Ed25519 key is 32 zero bytes, and a contract whose
+// id hash is 32 zero bytes. Nobody can sign for the first and no
+// contract can be deployed at the second, so either one as a party
+// or token would create a job that can never settle.
+const ZERO_ACCOUNT: &str = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+const ZERO_CONTRACT: &str = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -112,6 +119,17 @@ impl TahapPay {
         deadline: u64,
         fund_by: u64,
     ) -> Result<(), Error> {
+        // Reject zero addresses before asking for a signature: a zero
+        // payer could never sign, a zero freelancer could never be
+        // paid or submit, and a zero token can never pay out. Naming
+        // the failure here keeps it a clean DegenerateAddress instead
+        // of an impossible authorization or a later dead end.
+        if Self::is_zero_address(&env, &payer)
+            || Self::is_zero_address(&env, &freelancer)
+            || Self::is_zero_address(&env, &token)
+        {
+            return Err(Error::DegenerateAddress);
+        }
         // The payer signs the terms at deployment, so nobody can create
         // a job that names someone else as the payer. The freelancer
         // still checks the token address and the funded flag before
@@ -631,7 +649,13 @@ impl TahapPay {
         min_credit: i128,
     ) -> Result<i128, Error> {
         let job = Self::load(&env);
+        // The stray token must be its own contract, exactly as the
+        // job token must at creation: if it were the payer, the
+        // freelancer, or this contract, its transfer callback could
+        // act with that party's authority during the sweep.
         if token == job.token
+            || token == job.payer
+            || token == job.freelancer
             || token == env.current_contract_address()
             || to == env.current_contract_address()
             || to == token
@@ -664,6 +688,11 @@ impl TahapPay {
     /// the audit trail without an indexer.
     pub fn get_job(env: Env) -> Job {
         Self::load(&env)
+    }
+
+    fn is_zero_address(env: &Env, address: &Address) -> bool {
+        *address == Address::from_str(env, ZERO_ACCOUNT)
+            || *address == Address::from_str(env, ZERO_CONTRACT)
     }
 
     fn load(env: &Env) -> Job {

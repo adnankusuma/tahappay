@@ -106,7 +106,13 @@ for (const name of Object.keys(process.env)) {
 const RPC_URL = process.env.RPC_URL ?? "https://soroban-testnet.stellar.org";
 const rpcUrl = new URL(RPC_URL);
 const localRpc = ["localhost", "127.0.0.1"].includes(rpcUrl.hostname);
-if (rpcUrl.protocol !== "https:" && !localRpc) {
+// The local exception is for plaintext http only. Testing the
+// host alone would let any scheme through on a local name, so
+// file:, ftp:, ws:, and the rest are refused wherever they point.
+if (
+  rpcUrl.protocol !== "https:" &&
+  !(rpcUrl.protocol === "http:" && localRpc)
+) {
   throw new Error("RPC_URL must be https (or a local http server)");
 }
 if (rpcUrl.username || rpcUrl.password) {
@@ -168,9 +174,12 @@ for (const name of Object.keys(process.env)) {
 // family. A CA file or directory named by SSL_CERT_FILE or
 // SSL_CERT_DIR, and an OpenSSL config, module, or engine path,
 // can each change which certificates are trusted or load code
-// into the TLS stack, so they are refused too.
+// into the TLS stack, so they are refused too. SSLKEYLOGFILE
+// names a file TLS session secrets are appended to; a planted
+// value would write those secrets wherever it points, so it is
+// refused with them, before any connection is made.
 for (const name of [
-  "SSL_CERT_FILE", "SSL_CERT_DIR",
+  "SSL_CERT_FILE", "SSL_CERT_DIR", "SSLKEYLOGFILE",
   "OPENSSL_CONF", "OPENSSL_MODULES", "OPENSSL_ENGINES",
 ]) {
   if (name in process.env) {
@@ -459,7 +468,7 @@ function checkPrepared(tx, prepared) {
       ? 300_000_000n // 30 XLM
       : funcType === "hostFunctionTypeCreateContract" ||
           funcType === "hostFunctionTypeCreateContractV2"
-        ? 500_000_000n // 50 XLM, deployment rents storage up front
+        ? 1_000_000_000n // 100 XLM, deployment rents storage up front
         : 50_000_000n; // 5 XLM for ordinary calls
   if (BigInt(prepared.fee) > maxFee) {
     throw new Error(`refusing to sign: prepared fee ${prepared.fee} over cap`);
@@ -838,7 +847,7 @@ console.log("WASM hash: ", wasmHashHex);
 // web page. There is no environment override: a variable that can
 // replace the expected hash would let a stale or swapped artifact
 // deploy under a check that looks like it passed.
-const PINNED_WASM_HASH = "0c4eaa56dea78a701a7874f9ef7a73e2700d91416bf298a201006f278b3f9c08";
+const PINNED_WASM_HASH = "7a49c1f4558c7dad8ff79a716768d5d81acb94a74f85b578f524d810f7770832";
 if (PINNED_WASM_HASH !== wasmHashHex) {
   throw new Error(
     `wasm hash ${wasmHashHex} != pinned ${PINNED_WASM_HASH}; rebuild with stellar contract build --locked`,

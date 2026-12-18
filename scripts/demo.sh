@@ -448,6 +448,12 @@ CONFIG_DIR="$PASSWD_HOME/.config/stellar"
 NETWORK="testnet"
 RPC_URL="https://soroban-testnet.stellar.org"
 PASSPHRASE="Test SDF Network ; September 2015"
+# The native XLM token contract on testnet, pinned. The lookup
+# below must return exactly this id: a well-formed contract id
+# for some other asset, from a steered CLI config or RPC, would
+# otherwise deploy the job against the wrong token while every
+# shape check still passed.
+EXPECTED_TOKEN="CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"
 # Identity names are hardcoded like the network. An environment
 # override could point the demo at a different local identity, or at
 # a raw secret key that would land in the process list.
@@ -457,7 +463,7 @@ FREELANCER_IDENTITY="freelancer"
 # match it exactly before anything is deployed, so this script can
 # never put different code on testnet than the page and the README
 # describe.
-EXPECTED_WASM_HASH="0c4eaa56dea78a701a7874f9ef7a73e2700d91416bf298a201006f278b3f9c08"
+EXPECTED_WASM_HASH="7a49c1f4558c7dad8ff79a716768d5d81acb94a74f85b578f524d810f7770832"
 
 sha256() {
   if [ "$SHA256_MODE" = sum ]; then
@@ -651,6 +657,10 @@ if ! [[ "$TOKEN" =~ ^C[A-Z2-7]{55}$ ]]; then
   echo "native token lookup did not return a contract id" >&2
   exit 1
 fi
+if [ "$TOKEN" != "$EXPECTED_TOKEN" ]; then
+  echo "native token lookup returned $TOKEN, not the pinned testnet native token $EXPECTED_TOKEN; refusing" >&2
+  exit 1
+fi
 if [ "$PAYER" = "$FREELANCER" ]; then
   echo "payer and freelancer identities must be different accounts" >&2
   exit 1
@@ -704,7 +714,7 @@ CONTRACT=$(stellar_cli contract deploy \
   --rpc-url "$RPC_URL" \
   --network-passphrase "$PASSPHRASE" \
   --inclusion-fee 100000 \
-  --resource-fee 500000000 \
+  --resource-fee 1000000000 \
   -- \
   --payer "$PAYER" \
   --freelancer "$FREELANCER" \

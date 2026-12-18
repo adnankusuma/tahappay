@@ -48,12 +48,16 @@ into milestones, and then takes both sides' excuses away.
    so an exact match only succeeds on a refund above zero.
    Submitted work is never clawed back either way.
 
-Every state change emits an event carrying the terms or the reason
-— creation with both parties, token, amounts, window, deadline
-and fund-by time;
-release marked as approval or as a silence claim; refunds and
-cancels naming the milestone indexes. Together with the ledger
-transactions, the full history of a job can be audited without a
+Each mutating call emits an event marking the change. Creation
+carries both parties, the token, the milestone amounts, the review
+window, the deadline, and the fund-by time; a release is marked as
+an approval or a silence claim; refunds and cancels name the
+milestone indexes. The events are a trail, not a complete audit
+record on their own: a single-milestone dispute event, for
+example, names only the milestone index, not the proof hash or any
+reason for disputing. Read together with the ledger transactions
+that carried the calls, and with archive data once events age out
+of RPC retention, they help reconstruct a job's history without a
 server, an indexer, or an account with us.
 
 ## Why this shape
@@ -80,26 +84,33 @@ and the web page server, and bash for the shell demo. Dependency versions are lo
 cargo test --locked
 ```
 
-Thirty-nine tests cover the happy path, the silent-payer claim at the exact
-second the window ends, disputes, delivering a later milestone while
+Forty-one tests cover the happy path, the silent-payer claim at the exact
+second the window ends, disputes, a dispute arriving after the
+review window has closed, submitting before the job is funded, a
+bad milestone index and a split above 10,000 basis points,
+delivering a later milestone while
 an earlier one is disputed, mutual cancel of pending milestones,
 split rounding (dust goes to the payer, the two payouts always add
 up to the milestone, and both split extremes settle), reclaiming
 unsubmitted milestones while submitted ones survive, out-of-order
 submissions, double funding, double release, constructor validation
-including degenerate addresses, the payer signature, and a token
+including degenerate and zero addresses in every position, the payer signature, and a token
 that does not exist, submission and funding at or after the
 deadline, a zero proof hash, a disputed split on a near-maximum
 amount, the same proof hash being rejected for a second milestone,
 stray tokens being swept to an agreed recipient without touching
-escrow, a fee-skimming stray token rescued under a signed minimum
+escrow, a different asset being swept only when the signed amount
+is its exact whole balance in the contract, with a stale amount
+reverting and a stray token equal to either party or this contract
+rejected, a fee-skimming stray token rescued under a signed minimum
 credit, cancel and sweep reverting when the signed amount no longer
 matches the state, approval and dispute reverting on a proof hash
 that is not the submitted one, reclaim reverting on a signed
 refund that no longer matches, dispute-all freezing every open
 window at once and reverting when the signed index set no longer
 matches, including a signed set that would slide to a different
-set of the same size,
+set of the same size and a call with no window open reverting
+even when the signed set is empty,
 funding after the agreed fund-by time, one of two signatures not
 enough for a both-sides call including both sweeps, a payout that a
 fee-skimming token tries to short-change reverting in full,
@@ -300,16 +311,16 @@ truncating the answer.
 
 A run from 18 December 2026, if you would rather inspect than deploy:
 
-- Contract: `CCB5NOYWQGUIHS2UAXMGD7VJ3JTHQCFGTBG5T2AONM5TP4F24CIGOOUY`
-- Deploy: `27847194fcb67a3ae04742c8d9280a36f2d5f628507f9e1dfdc3c06bfee854dc`
-- Fund: `55532c822650959bda9d6627014a113c078ff76a86d1adf2f3ad0544268e9c5d`
-- Submit milestone 1: `9a85bc8d58104e5aa4fe5c4d83508ff90e6f633cd3e211ce621fc7dcb5cb48b1`
-- Approve milestone 1: `adc61b8c2ef519b5bf6896ea0b3f8806b1dc8239fb5e27795e388f12c3bed44d`
-- Submit milestone 2: `42cdcd6eb2d91495f64c06e5017d9148d9a226c0623a50e3702a05f71c514408`
-- Dispute milestone 2: `c0aa71e90160f4cdd4cf48f8690bed39006a5034e3dc519726acdcde373d6fa1`
-- Resolve 60/40: `de344dcc8d0e58d2d0d76af8c4837514d186315ca08dfd9e3e8c30dae3df30b9`
+- Contract: `CBSGVMLNNFEVSYSLSRZBPUT2PPCUV2TLGSQFR2ZXKDRGNR3J2YSCTW77`
+- Deploy: `3f8999ad49b14332d85b32cf1c529241a4f6eb223f08845e2e2a93a203ee4704`
+- Fund: `3c5c16f45c89ac026a670b63992823b406e353737c05826ce8709f5736f4c6c3`
+- Submit milestone 1: `59c5e8f2b8a3fb696809d16f36057ce7ceeb51c62706594a0daae3bb4cb905b9`
+- Approve milestone 1: `7140a1378225cbd0dc7d6eea30f763da38298e97ed15daa7fb8f7d50f6f7354c`
+- Submit milestone 2: `202d7fa4457b6a777c3174026ccd4489e77112ebf3d9a2ef46c3111fea32160c`
+- Dispute milestone 2: `2e9cba0cb5545f1a1e4aa964b0a060d52ee312babe16bcf639f0a19cb7b37fe2`
+- Resolve 60/40: `e7037d68505819cccb2a5d42057a2697a61cb1551235dbab846ebc5dba8f956e`
 
-Contract wasm hash: `0c4eaa56dea78a701a7874f9ef7a73e2700d91416bf298a201006f278b3f9c08`. The web page refuses to
+Contract wasm hash: `7a49c1f4558c7dad8ff79a716768d5d81acb94a74f85b578f524d810f7770832`. The web page refuses to
 render a job whose contract code does not match this hash.
 
 Milestone 1 ended Released, milestone 2 ended Resolved, and the
@@ -318,9 +329,12 @@ contract balance went back to zero.
 ## Read a job from the browser
 
 `web/index.html` is a static page with the Stellar SDK bundled in
-`web/vendor/`, so it loads nothing from a CDN. Paste a contract id
+`web/vendor/`, so it loads nothing from a CDN. It is testnet only:
+the testnet Soroban RPC endpoint and network passphrase are fixed
+in the page, so a mainnet contract id will not be found there.
+Paste a testnet contract id
 and it checks the contract code against the published wasm hash,
-reads the job and the token balance from Soroban RPC, and renders
+reads the job and the token balance from testnet Soroban RPC, and renders
 the milestone states and full proof hashes. The bundled file is
 `dist/stellar-sdk.min.js` from `@stellar/stellar-sdk` 17.5.0, the
 version locked in `package-lock.json`, copied byte for byte. Its
@@ -341,19 +355,19 @@ python3 -m http.server --directory web 8000
 
 | Function | Who signs | What it does |
 | --- | --- | --- |
-| `__constructor` | payer | Creates the job with the parties, token, milestones, review window, deadline and fund-by time |
-| `fund` | payer | Moves the full amount into the contract, once |
-| `submit_proof` | freelancer | Anchors the work hash, starts the review window |
+| `__constructor(payer, freelancer, token, amounts, review_window, deadline, fund_by)` | payer | Creates the job with the parties, token, milestone amounts, review window, deadline and fund-by time |
+| `fund()` | payer | Moves the full amount into the contract, once |
+| `submit_proof(index, proof_hash)` | freelancer | Anchors the work hash, starts the review window |
 | `approve(index, proof_hash)` | payer | Releases a submitted milestone now, bound to the submitted proof hash |
-| `claim_after_window` | freelancer | Releases a submitted milestone after the window |
+| `claim_after_window(index)` | freelancer | Releases a submitted milestone after the window |
 | `dispute(index, proof_hash)` | payer | Freezes a submitted milestone inside the window, bound to the submitted proof hash |
 | `dispute_all(expected_indexes)` | payer | Freezes every submitted milestone still inside its window, bound to the exact signed set of indexes |
-| `resolve` | payer and freelancer | Settles a dispute with an agreed split in basis points |
+| `resolve(index, freelancer_bps)` | payer and freelancer | Settles a dispute with an agreed split, the freelancer share in basis points |
 | `reclaim_unsubmitted(expected_refund)` | payer | Takes back never-submitted milestones after the deadline, bound to the signed refund amount |
 | `cancel_pending(expected_refund)` | payer and freelancer | Refunds never-submitted milestones early, by mutual agreement on the exact amount |
-| `sweep_excess` | payer and freelancer | Sends an agreed exact amount above what open milestones owe to an agreed recipient |
-| `sweep_token` | payer and freelancer | Rescues a different asset sent to the contract by mistake, with a signed minimum the recipient must receive |
-| `get_job` | anyone | Reads the whole job in one call |
+| `sweep_excess(to, expected_excess)` | payer and freelancer | Sends the exact amount above what open milestones owe to an agreed recipient |
+| `sweep_token(token, to, expected_amount, min_credit)` | payer and freelancer | Rescues a different asset sent to the contract by mistake. The signed amount must be that asset's exact whole balance in the contract, so there is no partial sweep, and the recipient must receive at least the signed minimum |
+| `get_job()` | anyone | Reads the whole job in one call |
 
 ## Honest limits
 
@@ -398,16 +412,22 @@ python3 -m http.server --directory web 8000
   terms at creation; submitting the first proof is their consent,
   after checking the token address and the funded flag. Reading a
   job needs a Stellar RPC endpoint, and old events eventually age
-  out of RPC retention, so a full audit of an old job needs ledger
-  archive data.
+  out of RPC retention, so reconstructing the history of an old
+  job needs the ledger transactions and archive data, not the
+  events alone.
 - A proof hash can only be used once per job, so the same delivery
   cannot be sold as two milestones in one job. Nothing stops the
   same hash appearing in a different job; that is a reputation
   problem, not a contract one. Tokens sent to the contract by
   mistake can be swept to a recipient both sides sign for, but only
-  the amount above what open milestones still owe. A different
-  asset sent by mistake can be swept the same way. Both sides sign
-  the exact amount and the least the recipient must receive, so a
+  the exact amount above what open milestones still owe. A different
+  asset sent by mistake is stricter: both sides sign its exact
+  whole balance in the contract, and the call reverts if the
+  balance is anything else, so part of a stray balance cannot be
+  swept and leave the rest behind, and more of that asset arriving
+  after signing means signing again for the new whole balance.
+  Both sides also sign
+  the least the recipient must receive, so a
   stray token that skims a transfer fee can still be rescued under
   a lower signed floor while the debit stays exact.
 - One contract per job. Deployment is cheap on Stellar, and it keeps

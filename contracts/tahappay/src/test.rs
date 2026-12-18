@@ -1266,3 +1266,67 @@ fn payout_from_an_escrow_below_the_milestone_reverts() {
     assert_eq!(fee.balance(&contract), 100);
     assert_eq!(fee.balance(&freelancer), 0);
 }
+
+#[test]
+fn constructor_rejects_zero_addresses() {
+    extern crate std;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    // The all-zero payload in both representable forms: account and
+    // contract. Each position is tried, with the other two addresses
+    // valid and distinct, so the zero is the only defect. A real
+    // token is used where the token is not the zero under test.
+    let zero_account = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+    let zero_contract = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
+    for zero in [zero_account, zero_contract] {
+        for position in 0..3 {
+            let env = Env::default();
+            env.mock_all_auths();
+            env.ledger().with_mut(|ledger| ledger.timestamp = 1_000_000);
+            let payer = Address::generate(&env);
+            let freelancer = Address::generate(&env);
+            let token_admin = Address::generate(&env);
+            let token = env
+                .register_stellar_asset_contract_v2(token_admin)
+                .address();
+            let zero_address = Address::from_str(&env, zero);
+            let (payer, freelancer, token) = match position {
+                0 => (zero_address, freelancer, token),
+                1 => (payer, zero_address, token),
+                _ => (payer, freelancer, zero_address),
+            };
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                env.register(
+                    TahapPay,
+                    (
+                        payer,
+                        freelancer,
+                        token,
+                        Vec::from_array(&env, [100i128]),
+                        3600u64,
+                        2_000_000u64,
+                        2_000_000u64,
+                    ),
+                )
+            }));
+            assert!(result.is_err(), "zero {zero} at position {position}");
+        }
+    }
+}
+
+#[test]
+fn sweep_token_rejects_token_equal_to_a_party_or_this_contract() {
+    let setup = setup(&[500], 3600, 86_400);
+    let client = client(&setup);
+    client.fund();
+    // The stray token may not be the payer, the freelancer, or this
+    // contract: its transfer would run with that party's authority.
+    // The check fires before any balance or signature handling, so
+    // the amounts here never get a chance to matter.
+    for bad_token in [&setup.payer, &setup.freelancer, &setup.contract] {
+        assert_eq!(
+            client.try_sweep_token(bad_token, &setup.payer.clone(), &1, &1),
+            Err(Ok(Error::DegenerateAddress))
+        );
+    }
+    assert_eq!(balance(&setup, &setup.contract), 500);
+}

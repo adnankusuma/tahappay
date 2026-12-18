@@ -9,6 +9,7 @@
     StrKey,
     xdr,
     scValToNative,
+    hash,
   } = window.StellarSdk ?? {};
   const input = document.getElementById("contract-id");
   const button = document.getElementById("lookup-button");
@@ -22,7 +23,8 @@
   // every simulation and handed to TransactionBuilder, which
   // reads the account id and sequence back off it, and the
   // archived-storage check builds a LedgerKeyContractData and
-  // serializes the LedgerKey around it. A constructor that
+  // serializes the LedgerKey around it, and the ledger header
+  // hash check hashes header bytes. A constructor that
   // exists but cannot be called, or an instance missing those
   // methods, is the same half-loaded bundle, so both are probed
   // here while the button is still disabled.
@@ -63,21 +65,30 @@
       // as the pinned bundle produces it. A bundle that
       // serializes some other key would ask the RPC about the
       // wrong entry while looking healthy.
-      return probeKey?.toXdr?.("base64") ===
-        "AAAABgAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABQAAAAB";
+      if (probeKey?.toXdr?.("base64") !==
+          "AAAABgAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABQAAAAB") {
+        return false;
+      }
+      // The empty-input SHA-256 digest, as the pinned bundle
+      // produces it. A hash function that answers anything else
+      // would wave through a ledger header that does not match
+      // the record carrying it.
+      return typeof hash === "function" &&
+        [...hash(new Uint8Array(0))]
+          .map((b) => b.toString(16).padStart(2, "0")).join("") ===
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
     } catch {
       return false;
     }
   }
   const sdkReady = [rpc, Contract, TransactionBuilder, Networks, BASE_FEE,
-    Account, Address, StrKey, xdr, scValToNative]
+    Account, Address, StrKey, xdr, scValToNative, hash]
     .every((value) => value !== undefined && value !== null) &&
     typeof rpc?.Server === "function" &&
     typeof rpc?.Api?.isSimulationError === "function" &&
     typeof rpc?.Api?.isSimulationRestore === "function" &&
     typeof rpc?.Server?.prototype?.getLedgerEntries === "function" &&
     typeof rpc?.Server?.prototype?.simulateTransaction === "function" &&
-    typeof rpc?.Server?.prototype?.getLatestLedger === "function" &&
     typeof Contract === "function" &&
     typeof Contract?.prototype?.call === "function" &&
     typeof TransactionBuilder === "function" &&
@@ -98,6 +109,8 @@
     typeof xdr?.LedgerKeyContractData === "function" &&
     typeof xdr?.LedgerKey?.prototype?.toXdr === "function" &&
     typeof xdr?.ScVal?.scvLedgerKeyContractInstance === "function" &&
+    typeof xdr?.LedgerHeader?.fromXdr === "function" &&
+    typeof hash === "function" &&
     // The exact durability this page asks for, name and value. A
     // look-alike carrying some other value would read a different
     // storage class than the one the instance entry lives in.
@@ -113,10 +126,20 @@
   }
 
   const RPC_URL = "https://soroban-testnet.stellar.org";
+  // The latest ledger sequence and close time are read from
+  // Horizon, not from the RPC getLatestLedger call. That reply
+  // carries the whole ledger metadata and can run past a
+  // megabyte on a busy ledger, all to read two numbers. The
+  // Horizon ledgers record carrying the same sequence and close
+  // time is a few kilobytes, and the read below caps it well
+  // under the metadata reply it replaces.
+  const HORIZON_LEDGER_URL =
+    "https://horizon-testnet.stellar.org/ledgers?order=desc&limit=1";
+  const HORIZON_LEDGER_MAX_BYTES = 65536;
   // The wasm hash of the TahapPay contract this page knows how to
   // read, as published in the README. A look-alike contract that
   // returns a perfect job shape but runs different code is refused.
-  const EXPECTED_WASM_HASH = "0c4eaa56dea78a701a7874f9ef7a73e2700d91416bf298a201006f278b3f9c08";
+  const EXPECTED_WASM_HASH = "7a49c1f4558c7dad8ff79a716768d5d81acb94a74f85b578f524d810f7770832";
   // A well-known unfunded account works as the simulation source; the
   // call is read-only and never submitted.
   const SIM_SOURCE = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
@@ -165,10 +188,10 @@
     return /^0+$/.test(hex) ? "\u2014" : hex;
   }
 
-  // Time verdicts come from the ledger close time the RPC
+  // Time verdicts come from the ledger close time Horizon
   // reports, not from the reader clock. A reader clock set wrong
   // must not refuse a real job or call funding closed early. When
-  // the RPC gives no usable ledger time, the bounds below loosen
+  // Horizon gives no usable ledger time, the bounds below loosen
   // and the page says the verdicts rest on the reader clock.
   function validateJob(job, contractId, ledgerTime) {
     if (!job || typeof job !== "object") return null;
@@ -373,10 +396,10 @@
       "The RPC reports contract code matching the published TahapPay wasm hash" +
         (ledger ? " at ledger " + ledger : "") + ". " +
         (ledgerTime === null || ledgerTime === undefined
-          ? "The RPC gave no usable ledger close time, so the time checks " +
-            "on this page rest on your clock. "
+          ? "No usable ledger close time was read from Horizon, so the " +
+            "time checks on this page rest on your clock. "
           : "The time checks on this page use the ledger close " +
-            "time the RPC reports, not your clock. ") +
+            "time Horizon reports, not your clock. ") +
         "The token is " + tokenKind + " and its contract reports a balance of " +
         units(tokenBalance) + ". " +
         "Before starting work, check the contract id, the token id, " +
@@ -454,52 +477,128 @@
     }
   }
 
-  // The close time out of a getLatestLedger reply, or null when
-  // the reply carries nothing usable. The header shape matches
-  // what the demo script reads from the same RPC call. A time
-  // that cannot be a real ledger close is not usable either:
-  // near zero, before Stellar existed, in milliseconds instead
-  // of seconds, or far ahead of the reader clock. Those fall
-  // back to the labelled reader-clock checks instead of driving
-  // the time verdicts. The header must name the same ledger the
-  // reply claims, sequence for sequence, or the close time could
-  // belong to some other ledger than the readings it is checked
-  // against. The far-future margin is five years: with the
-  // sequence and the duplicate closeTime field both agreeing, a
-  // close time well ahead of the reader clock says more about
-  // that clock being set far behind than about the reply, and a
-  // year of margin refused real jobs on such a clock. Five years
-  // still throws away the millisecond-scale garbage, which lands
-  // tens of thousands of years out.
-  function ledgerCloseTime(latest) {
-    const header = latest?.headerXdr;
-    const headerSeq =
-      typeof header?.ledgerSeq === "function" ? header.ledgerSeq() : header?.ledgerSeq;
-    if (!Number.isSafeInteger(latest?.sequence) || headerSeq !== latest.sequence) {
-      return null;
-    }
-    const scpValue =
-      typeof header?.scpValue === "function" ? header.scpValue() : header?.scpValue;
-    const rawCloseTime = scpValue?.closeTime;
-    const closeTime = Number(
-      typeof rawCloseTime === "function" ? rawCloseTime() : rawCloseTime,
-    );
-    if (!Number.isSafeInteger(closeTime)) return null;
-    // The SDK also returns the reply closeTime field beside the
-    // header. When both are there they must agree exactly; a
-    // reply whose two copies differ, or whose field is not a
-    // whole number of seconds, is not trusted for time verdicts.
-    if (latest?.closeTime !== undefined && latest?.closeTime !== null) {
-      const fieldTime = Number(latest.closeTime);
-      if (!Number.isSafeInteger(fieldTime) || fieldTime !== closeTime) {
+  // The close time out of a Horizon ledgers record, or null
+  // when the record carries nothing usable. The header inside
+  // the record must hash to the hash the record claims, name
+  // the same sequence the record claims, and carry the same
+  // close time the record claims in closed_at, or the close
+  // time could belong to some other ledger than the readings
+  // it is checked against. That agreement is internal
+  // consistency, not proof Horizon is honest; the caller ties
+  // the sequence to the job simulation reading, and the page
+  // words the result as Horizon's report. A time that cannot
+  // be a real ledger close is not usable either: near zero,
+  // before Stellar existed, in milliseconds instead of
+  // seconds, or far ahead of the reader clock. Those fall
+  // back to the labelled reader-clock checks instead of
+  // driving the time verdicts. The far-future margin is five
+  // years: with the sequence, the header hash, and closed_at
+  // all agreeing, a close time well ahead of the reader clock
+  // says more about that clock being set far behind than
+  // about the record, and a year of margin refused real jobs
+  // on such a clock. Five years still throws away the
+  // millisecond-scale garbage, which lands tens of thousands
+  // of years out.
+  function ledgerCloseTime(record) {
+    try {
+      if (!Number.isSafeInteger(record?.sequence)) return null;
+      if (typeof record.header_xdr !== "string" ||
+          record.header_xdr.length > 8192 ||
+          record.header_xdr.length % 4 !== 0 ||
+          !/^[A-Za-z0-9+/]+={0,2}$/.test(record.header_xdr)) {
         return null;
       }
-    }
-    const readerNow = Math.floor(Date.now() / 1000);
-    if (closeTime <= 1_400_000_000 || closeTime > readerNow + 5 * 366 * 86400) {
+      if (typeof record.hash !== "string" ||
+          !/^[0-9a-f]{64}$/.test(record.hash)) {
+        return null;
+      }
+      if (typeof record.closed_at !== "string") return null;
+      const headerBytes = Uint8Array.from(
+        atob(record.header_xdr), (c) => c.charCodeAt(0));
+      const digest = [...hash(headerBytes)]
+        .map((b) => b.toString(16).padStart(2, "0")).join("");
+      if (digest !== record.hash) return null;
+      const header = xdr.LedgerHeader.fromXdr(record.header_xdr, "base64");
+      const headerSeq =
+        typeof header?.ledgerSeq === "function"
+          ? header.ledgerSeq() : header?.ledgerSeq;
+      if (headerSeq !== record.sequence) return null;
+      const scpValue =
+        typeof header?.scpValue === "function"
+          ? header.scpValue() : header?.scpValue;
+      const rawCloseTime = scpValue?.closeTime;
+      const closeTime = Number(
+        typeof rawCloseTime === "function" ? rawCloseTime() : rawCloseTime,
+      );
+      if (!Number.isSafeInteger(closeTime)) return null;
+      if (Date.parse(record.closed_at) !== closeTime * 1000) return null;
+      const readerNow = Math.floor(Date.now() / 1000);
+      if (closeTime <= 1_400_000_000 ||
+          closeTime > readerNow + 5 * 366 * 86400) {
+        return null;
+      }
+      return closeTime;
+    } catch {
       return null;
     }
-    return closeTime;
+  }
+
+  // The Horizon answer is read a chunk at a time under a byte
+  // cap, so an oversized body is refused while it is still
+  // arriving, not after it has been buffered whole and handed
+  // to the JSON parser. A body that cannot be read that way,
+  // or does not parse, is no usable answer at all; the caller
+  // falls back to the labelled reader-clock checks. Redirects
+  // are refused: a redirect would hand the question, and the
+  // close time the time verdicts rest on, to a different
+  // server than the one named here.
+  async function latestLedger() {
+    const controller =
+      typeof AbortController === "function" ? new AbortController() : null;
+    const timer = controller
+      ? setTimeout(() => controller.abort(), 15000) : null;
+    try {
+      const res = await fetch(HORIZON_LEDGER_URL, {
+        redirect: "error",
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        return null;
+      }
+      const reader = res.body?.getReader?.();
+      if (!reader) {
+        await res.body?.cancel().catch(() => {});
+        return null;
+      }
+      const chunks = [];
+      let total = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.length;
+        if (total > HORIZON_LEDGER_MAX_BYTES) {
+          await reader.cancel().catch(() => {});
+          return null;
+        }
+        chunks.push(value);
+      }
+      const body = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        body.set(chunk, offset);
+        offset += chunk.length;
+      }
+      const record = JSON.parse(
+        new TextDecoder("utf-8", { fatal: true }).decode(body),
+      )?._embedded?.records?.[0];
+      if (!record || typeof record !== "object") return null;
+      return { sequence: record.sequence, ledgerTime: ledgerCloseTime(record) };
+    } catch {
+      return null;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
   }
 
   // The instance entry the RPC returns must be the entry that was
@@ -618,22 +717,25 @@
       // The ledger close time the time verdicts rest on. It has
       // to come from about the same ledger as the job read, under
       // the same consistency check as every other reading here.
-      // A reply that cannot be fetched, or carries no usable
+      // A record that cannot be fetched, or carries no usable
       // close time, leaves ledgerTime null and the checks fall
       // back to loosened reader-clock bounds, labelled as such.
-      // A reply from a different ledger is not a fallback case:
-      // the readings disagree, so the lookup asks for a retry.
+      // A record from a different ledger is not a fallback
+      // case: the readings disagree, so the lookup asks for a
+      // retry. Horizon is a second service from the RPC and
+      // can lag its ingestion by a few ledgers, so the
+      // tolerance here is five ledgers, about twenty-five
+      // seconds, still inside the minute of slack the time
+      // bounds in validateJob allow around the ledger time.
       let ledgerTime = null;
-      let latest = null;
-      try {
-        latest = await server.getLatestLedger();
-      } catch {
-        latest = null;
-      }
+      const latest = await latestLedger();
       if (seq !== lookupSeq) return;
       if (latest && Number.isSafeInteger(latest.sequence)) {
-        checkLedger(latest.sequence, sim.latestLedger);
-        ledgerTime = ledgerCloseTime(latest);
+        if (!Number.isSafeInteger(sim.latestLedger) ||
+            Math.abs(latest.sequence - sim.latestLedger) > 5) {
+          throw ledgerMoved();
+        }
+        ledgerTime = latest.ledgerTime;
       }
       const rawJob = scValToNative(sim.result.retval);
       const checked = validateJob(rawJob, contractId, ledgerTime);

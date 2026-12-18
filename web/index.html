@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src https://soroban-testnet.stellar.org; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src https://soroban-testnet.stellar.org https://horizon-testnet.stellar.org; base-uri 'none'; form-action 'none'">
 <title>TahapPay — milestone escrow on Stellar</title>
 <style>
   :root {
@@ -117,7 +117,7 @@
   <div class="lookup">
     <label for="contract-id">Contract id (testnet)</label>
     <div class="row">
-      <input id="contract-id" placeholder="C..." value="CCB5NOYWQGUIHS2UAXMGD7VJ3JTHQCFGTBG5T2AONM5TP4F24CIGOOUY" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false">
+      <input id="contract-id" placeholder="C..." value="CBSGVMLNNFEVSYSLSRZBPUT2PPCUV2TLGSQFR2ZXKDRGNR3J2YSCTW77" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false">
       <button id="lookup-button" type="button" disabled>Read job</button>
     </div>
     <div id="result" aria-live="polite"><p>Loading the job lookup. If this message stays, JavaScript may be turned off or the page scripts did not load; turn JavaScript on, or reload the page to try again.</p></div>
@@ -136,9 +136,14 @@
 
   <footer>
     Built for Stellar Hacks: Full Orbit. Testnet only, not audited, do
-    not put real money in it yet. Reads go to
-    https://soroban-testnet.stellar.org and only jobs whose contract
-    code matches the published TahapPay wasm hash are rendered.
+    not put real money in it yet. Job reads go to
+    https://soroban-testnet.stellar.org and the latest ledger close
+    time comes from https://horizon-testnet.stellar.org. A job is
+    rendered only when the RPC reports contract code matching the
+    published TahapPay wasm hash. That match, the job, and the token
+    balance are the RPC's reports, not independently verified by
+    this page, so check the contract id and token id against what
+    was agreed before relying on a reading.
     <span id="footer-note">The prefilled contract id is the
     recorded demo job.</span>
   </footer>

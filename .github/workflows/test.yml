@@ -87,7 +87,7 @@ jobs:
       # produced by a macro from outside the Rust sources in
       # this repo, since no ignore token is written here. The
       # run itself must then pass.
-      - name: Contract tests, at least 39 listed and passing
+      - name: Contract tests, at least 41 listed and passing
         run: |
           python3 - <<'PY'
           import os, re, sys, tomllib
@@ -123,7 +123,7 @@ jobs:
           PY
           listed=$(cargo test --locked -- --list | grep -c ': test$')
           echo "tests listed: $listed"
-          test "$listed" -ge 39
+          test "$listed" -ge 41
           cargo test --locked
 
   # Verification runs in its own job on a fresh checkout. It never
@@ -2286,7 +2286,7 @@ jobs:
               if [ "${FAKE_BAD_ADDRESS:-}" = "token" ]; then
                 echo "not-a-contract"
               else
-                echo "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                echo "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"
               fi ;;
             *"contract build"*)
               if [ "${FAKE_OVERSIZED:-}" = "stdout" ]; then
@@ -2322,7 +2322,7 @@ jobs:
               # in the demo lets exactly that mutation through.
               payer_addr=GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
               freelancer_addr=GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB
-              token_addr=CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+              token_addr=CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC
               amount1=30000000; amount2=70000000; total=100000000
               review=3600; dl=$deadline; fb=$deadline
               if [ -e "$FAKE_STELLAR_LOG.final" ]; then
@@ -2550,7 +2550,7 @@ jobs:
             echo "a deploy or invoke call is missing --no-cache:" >&2
             cat "$log" >&2; exit 1
           }
-          awk '/^contract deploy / && ($0 !~ /--inclusion-fee 100000( |$)/ || $0 !~ /--resource-fee 500000000( |$)/) { bad = 1 } /^contract invoke / && ($0 !~ /--inclusion-fee 100000( |$)/ || $0 !~ /--resource-fee 50000000( |$)/) { bad = 1 } END { exit bad }' "$log" || {
+          awk '/^contract deploy / && ($0 !~ /--inclusion-fee 100000( |$)/ || $0 !~ /--resource-fee 1000000000( |$)/) { bad = 1 } /^contract invoke / && ($0 !~ /--inclusion-fee 100000( |$)/ || $0 !~ /--resource-fee 50000000( |$)/) { bad = 1 } END { exit bad }' "$log" || {
             echo "a deploy or invoke call is missing its fee caps:" >&2
             cat "$log" >&2; exit 1
           }
