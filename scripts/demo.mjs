@@ -207,6 +207,19 @@ async function send(tx, signers) {
   // Sign any authorization entries that belong to our extra signers.
   // The source account's own invocation needs no separate entry.
   const latest = await server.getLatestLedger();
+  // The header above is only as honest as the RPC. Horizon is a
+  // second service; its latest ledger must roughly agree, or the
+  // auth expiry counted from this sequence is not trusted.
+  {
+    const res = await fetch("https://horizon-testnet.stellar.org/ledgers?order=desc&limit=1", {
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) throw new Error("Horizon latest ledger check failed");
+    const horizonLatest = (await res.json())._embedded.records[0];
+    if (Math.abs(horizonLatest.sequence - latest.sequence) > 5) {
+      throw new Error("refusing to sign: RPC and Horizon disagree on the latest ledger");
+    }
+  }
   // The auth expiry is signed, so the ledger it is counted from gets
   // checked too: sequence must match the header the RPC sent, and
   // the header close time must be fresh. An inflated sequence would
@@ -341,6 +354,9 @@ async function send(tx, signers) {
 
 async function buildTx(source, operation) {
   const account = await server.getAccount(source.publicKey());
+  if (account.accountId() !== source.publicKey()) {
+    throw new Error("refusing to build: RPC returned a different source account");
+  }
   return new TransactionBuilder(account, {
     fee: BASE_FEE,
     networkPassphrase: PASSPHRASE,
@@ -369,8 +385,12 @@ if (wasm.length < 1000 || wasm.subarray(0, 4).toString("latin1") !== "\0asm") {
 }
 const wasmHashHex = Buffer.from(hash(wasm)).toString("hex");
 console.log("WASM hash: ", wasmHashHex);
-if (process.env.EXPECTED_WASM_HASH && process.env.EXPECTED_WASM_HASH !== wasmHashHex) {
-  throw new Error(`wasm hash ${wasmHashHex} != EXPECTED_WASM_HASH`);
+const PINNED_WASM_HASH = "a79b31501a455421c5bc99a0aca4924da6546a094f7c26612434f43ed0f6d8d6";
+const expectedWasmHash = process.env.EXPECTED_WASM_HASH ?? PINNED_WASM_HASH;
+if (expectedWasmHash !== wasmHashHex) {
+  throw new Error(
+    `wasm hash ${wasmHashHex} != expected ${expectedWasmHash}; rebuild with stellar contract build --locked`,
+  );
 }
 
 console.log("Payer:     ", payer.publicKey());

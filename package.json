@@ -4,7 +4,7 @@
   "description": "Milestone escrow for freelance work, built on Stellar.",
   "scripts": {
     "demo": "node scripts/demo.mjs",
-    "test": "cargo test"
+    "test": "cargo test --locked"
   },
   "keywords": [],
   "author": "Adnan Kusuma Praja",

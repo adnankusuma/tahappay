@@ -65,7 +65,7 @@ the shell demo. Dependency versions are locked in `Cargo.lock` and
 cargo test --locked
 ```
 
-Twenty-nine tests cover the happy path, the silent-payer claim at the exact
+Thirty tests cover the happy path, the silent-payer claim at the exact
 second the window ends, disputes, delivering a later milestone while
 an earlier one is disputed, mutual cancel of pending milestones,
 split rounding (dust goes to the payer, the two payouts always add
@@ -112,16 +112,16 @@ bash scripts/demo.sh
 
 A run from 18 December 2026, if you would rather inspect than deploy:
 
-- Contract: `CDAV53QSBUPNJV34DOX5E67RCOVOFVFN27QWSWPO2JWL3TPT2H2MSQNJ`
-- Deploy: `2390f12c3fcb05e70cff35cce259e7e3d8260be3816e2e699b8a54b19fd6051f`
-- Fund: `05cf0d04de3db830d0981e50a3f7130818caf62a1f0dc0114c5b0318a3d21fff`
-- Submit milestone 1: `5b7516604356a8216cc6eee5c70ffe838eeedd0a3418658512b4a9e5ef37ad51`
-- Approve milestone 1: `e175b892158020597770bd0fdaf940116be93fbe23c21844d677290ef98add07`
-- Submit milestone 2: `52669302ada12b16404ea2734e69c6a718e9f02f4a23423638c8a5812ab7c253`
-- Dispute milestone 2: `931b4f9e931fb5d1fa037bb1555a30ed7cda32ba73a1b2759896a5653a7d7288`
-- Resolve 60/40: `9ced93c12e5b1dde1833225f392e552a00eb5f632f3c4c6cabdb413715e5d7b2`
+- Contract: `CC4W7XCXIBVOVK6PMZIOWPLF2DSDT7HWPVSFGXDK4PNPIPMTTS4KYCPE`
+- Deploy: `44bcd65e31060714bf4ee49a0aac5654081afe0aad3c2100b8cb19981824220d`
+- Fund: `7ede4a70dba01ab5c5bcaf211fef668bc455320127095326b181916181ec1c00`
+- Submit milestone 1: `55f0999cf0483850e1d7724e0671ce8c742a8a5fcc48a35775e33ed5d6f2eb21`
+- Approve milestone 1: `6db11f0e0c6c6a1ac1890db613e2b2a72ae032f128b5c1114ae61a8319881ea3`
+- Submit milestone 2: `ada9bc723c1755727f54d88d31426158b7be440b8eb9bb55e07e1324985df3c9`
+- Dispute milestone 2: `76b606f6f45c49bf46de7f5577969aa65a86c8112caf0be885b3fa65916eeae7`
+- Resolve 60/40: `ba0f1fcf7e24acaef66dc5cb07a5bf6eae121e577a0a0d1434a5345f8440702e`
 
-Contract wasm hash: `c47e345b35c3dd990d4304f79f4b8f5045ba8843bb20a61760b03f3c7cb19ed8`. The web page refuses to
+Contract wasm hash: `a79b31501a455421c5bc99a0aca4924da6546a094f7c26612434f43ed0f6d8d6`. The web page refuses to
 render a job whose contract code does not match this hash.
 
 Milestone 1 ended Released, milestone 2 ended Resolved, and the
@@ -129,9 +129,11 @@ contract balance went back to zero.
 
 ## Read a job from the browser
 
-`web/index.html` is a single static page. Paste a contract id and it
-reads the job straight from Soroban RPC and renders the milestone
-states and proof hashes. No build step:
+`web/index.html` is a static page with the Stellar SDK bundled in
+`web/vendor/`, so it loads nothing from a CDN. Paste a contract id
+and it checks the contract code against the published wasm hash,
+reads the job and the token balance from Soroban RPC, and renders
+the milestone states and full proof hashes. No build step:
 
 ```bash
 python3 -m http.server --directory web 8000
@@ -152,6 +154,7 @@ python3 -m http.server --directory web 8000
 | `reclaim_unsubmitted` | payer | Takes back never-submitted milestones after the deadline |
 | `cancel_pending` | payer and freelancer | Refunds never-submitted milestones early, by mutual agreement on the exact amount |
 | `sweep_excess` | payer and freelancer | Sends an agreed exact amount above what open milestones owe to an agreed recipient |
+| `sweep_token` | payer and freelancer | Rescues a different asset sent to the contract by mistake |
 | `get_job` | anyone | Reads the whole job in one call |
 
 ## Honest limits

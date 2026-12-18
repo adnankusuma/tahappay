@@ -559,6 +559,42 @@ impl TahapPay {
         Ok(excess)
     }
 
+    /// A different asset sent to this contract by mistake has no
+    /// other way out. Both sides sign the exact token, recipient,
+    /// and amount. The job token itself is refused here; it goes
+    /// through sweep_excess so escrow backing is never touched.
+    pub fn sweep_token(
+        env: Env,
+        token: Address,
+        to: Address,
+        expected_amount: i128,
+    ) -> Result<i128, Error> {
+        let job = Self::load(&env);
+        if token == job.token
+            || token == env.current_contract_address()
+            || to == env.current_contract_address()
+            || to == token
+        {
+            return Err(Error::DegenerateAddress);
+        }
+        match token.executable() {
+            Some(Executable::Wasm(_)) | Some(Executable::StellarAsset) => {}
+            _ => return Err(Error::DegenerateAddress),
+        }
+        job.payer.require_auth();
+        job.freelancer.require_auth();
+        let client = token::Client::new(&env, &token);
+        let balance = client.balance(&env.current_contract_address());
+        if balance <= 0 || balance != expected_amount {
+            return Err(Error::BadAmount);
+        }
+        Self::save(&env, &job);
+        Self::pay_token(&env, &token, &to, balance)?;
+        env.events()
+            .publish((symbol_short!("swept"),), (balance, to, token));
+        Ok(balance)
+    }
+
     /// Read the whole job in one call. The web page uses this to render
     /// the audit trail without an indexer.
     pub fn get_job(env: Env) -> Job {
@@ -588,7 +624,11 @@ impl TahapPay {
     }
 
     fn pay(env: &Env, job: &Job, to: &Address, amount: i128) -> Result<(), Error> {
-        let client = token::Client::new(env, &job.token);
+        Self::pay_token(env, &job.token, to, amount)
+    }
+
+    fn pay_token(env: &Env, token: &Address, to: &Address, amount: i128) -> Result<(), Error> {
+        let client = token::Client::new(env, token);
         let contract = env.current_contract_address();
         let contract_before = client.balance(&contract);
         let recipient_before = client.balance(to);

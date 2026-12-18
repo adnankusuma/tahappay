@@ -34,7 +34,7 @@ no indexer.
 ## It runs
 
 Testnet contract:
-CDAV53QSBUPNJV34DOX5E67RCOVOFVFN27QWSWPO2JWL3TPT2H2MSQNJ
+CC4W7XCXIBVOVK6PMZIOWPLF2DSDT7HWPVSFGXDK4PNPIPMTTS4KYCPE
 
 That job funded 10 XLM across two milestones. The first was submitted
 and approved. The second was submitted, disputed, and settled 60/40
@@ -43,12 +43,13 @@ and the contract balance ended at zero.
 
 To run it yourself: stellar contract build --locked, npm ci, then node
 scripts/demo.mjs. The demo makes its own testnet accounts, so there is
-nothing to set up first. There is also a single static page in web/
-that reads any job straight from Soroban RPC.
+nothing to set up first. There is also a static page in web/ that reads TahapPay jobs from
+Soroban RPC after checking the contract code against the published
+wasm hash. Repository: https://github.com/adnankusuma/tahappay
 
 ## Testing
 
-Twenty-nine contract tests, all passing. They cover the happy path, the
+Thirty contract tests, all passing. They cover the happy path, the
 silent-payer claim at the exact second the window ends, a dispute
 freezing both sides out, delivering a later milestone while an
 earlier one is disputed, mutual cancel, split rounding where the

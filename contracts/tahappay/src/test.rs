@@ -862,3 +862,33 @@ fn one_of_two_signatures_is_not_enough() {
     assert!(client.try_cancel_pending(&700).is_err());
     assert_eq!(balance(&setup, &setup.contract), 1000);
 }
+
+
+#[test]
+fn stray_other_token_can_be_swept_by_both_sides() {
+    let setup = setup(&[500], 3600, 86_400);
+    let client = client(&setup);
+    client.fund();
+    let other_admin = Address::generate(&setup.env);
+    let other = setup
+        .env
+        .register_stellar_asset_contract_v2(other_admin)
+        .address();
+    token::StellarAssetClient::new(&setup.env, &other).mint(&setup.contract, &77);
+    // The job token cannot go through this path.
+    assert_eq!(
+        client.try_sweep_token(&setup.token.clone(), &setup.payer.clone(), &500),
+        Err(Ok(Error::DegenerateAddress))
+    );
+    // A stale amount reverts; the exact signed amount sweeps.
+    assert_eq!(
+        client.try_sweep_token(&other.clone(), &setup.freelancer.clone(), &76),
+        Err(Ok(Error::BadAmount))
+    );
+    assert_eq!(
+        client.sweep_token(&other.clone(), &setup.freelancer.clone(), &77),
+        77
+    );
+    assert_eq!(token::Client::new(&setup.env, &other).balance(&setup.freelancer), 77);
+    assert_eq!(balance(&setup, &setup.contract), 500);
+}
