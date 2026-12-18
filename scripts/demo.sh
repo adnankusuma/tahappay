@@ -164,7 +164,10 @@ run_stellar() {
   local err_file status
   err_file=$(mktemp)
   if [ -n "$TIMEOUT_BIN" ]; then
-    if "$TIMEOUT_BIN" "$limit" stellar "$@" 2>"$err_file"; then
+    # -k sends KILL ten seconds after the TERM at the limit, so
+    # a CLI that ignores TERM still dies instead of hanging the
+    # demo past its own time limit.
+    if "$TIMEOUT_BIN" -k 10s "$limit" stellar "$@" 2>"$err_file"; then
       status=0
     else
       status=$?

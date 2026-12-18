@@ -30,7 +30,10 @@ into milestones, and then takes both sides' excuses away.
    being disputed, that milestone freezes. Disputing every open
    window at once names the exact set of milestone indexes the
    batch covers, and the call reverts if the set still inside
-   its window is not exactly that set.
+   its window is not exactly that set. When no window is open
+   the batch reverts with WrongState whatever set was signed,
+   empty included, so an empty signed set never reads as a
+   successful no-op dispute.
    It only moves when both sides sign the same split, so neither side
    can take the money alone. A dispute does not stop the freelancer
    delivering later milestones before the deadline; delivery order
@@ -39,7 +42,10 @@ into milestones, and then takes both sides' excuses away.
 6. Milestones that were never submitted go back to the payer after the
    job deadline, or earlier if both sides sign a mutual cancel.
    Both calls name the exact refund, and revert if the refund that
-   would execute is not the one that was signed.
+   would execute is not the one that was signed. When no milestone
+   is left pending the refund would be zero, and both calls revert
+   with WrongState even when zero is the amount that was signed,
+   so an exact match only succeeds on a refund above zero.
    Submitted work is never clawed back either way.
 
 Every state change emits an event carrying the terms or the reason
@@ -120,7 +126,12 @@ run under them. It will not run with `NODE_EXTRA_CA_CERTS` set, or
 with `NODE_TLS_REJECT_UNAUTHORIZED` set to `0`, because a planted
 CA bundle or switched-off certificate checking would let whoever
 sits on the connection answer for both the RPC and Horizon and
-defeat the cross-checks between them. It also refuses with
+defeat the cross-checks between them. The same goes for
+`NODE_USE_SYSTEM_CA` set to anything but `0` or empty, and for
+`SSL_CERT_FILE`, `SSL_CERT_DIR`, `OPENSSL_CONF`, `OPENSSL_MODULES`,
+or `OPENSSL_ENGINES` set with any value, because each of those can
+change which certificates are trusted or load code into the TLS
+stack. It also refuses with
 `NODE_OPTIONS` or `NODE_PATH` set, with any value, because those
 can preload code and steer module resolution for the SDK
 dependencies; Node applies them before the script starts, so the
@@ -178,14 +189,14 @@ published pin.
 
 A run from 18 December 2026, if you would rather inspect than deploy:
 
-- Contract: `CBJR3PVLA6BXTUE5IKVILMSOJCTC6JAGRVVNIJRG7UJ2ZQP5GJ6NBS4X`
-- Deploy: `6b4a859e54d8a3bc9bf435dd4772223471281258f2e62251d10a5a4a579f3a35`
-- Fund: `10f3088e206695eacab011e8af48c786d8d6c376099a31d0a448d5776b0f72f9`
-- Submit milestone 1: `36be1b21f78acf882fc8b79aa7a3d6e14092489a54f510b1ca22def1bd69f3e9`
-- Approve milestone 1: `776154d4eb27eeff1f55b0d785829db40da765af4dd9d59963f885476f1065c5`
-- Submit milestone 2: `81d41aee94e8b919f619bc79d7eaf5d895343ec2d825a646bd8c18a6ec73ec51`
-- Dispute milestone 2: `84f171341966f490506d814959749201c61a50468a86568c204dfe42c0c3bb63`
-- Resolve 60/40: `562029a984334610344d05cf86107e62a25b274c59b8ce90c8a821c3ace41d0c`
+- Contract: `CDE2VFJG5JPEQTVHIKPDSRY2FCC3A2NOX4HD4FOYHRQ5LKZX53RHQYYR`
+- Deploy: `52c2fd4fce65887f9e433879e00c1501c0d70f9fd3c69c1a1efcbc5d2192e2db`
+- Fund: `0b747217e3b3064c5489daac8f8cde86c20491e3de194ed49a1a387744e3346c`
+- Submit milestone 1: `cd8e39c6fa6a0ff56667454461ce18039c09161b9e6d79e1ef680b58505b9fbb`
+- Approve milestone 1: `be4b26013956db76527719dbd9ea08ef5e358f54e3065d9c90fda22690980dcd`
+- Submit milestone 2: `8cc462f3294b80c825b2832c230683012bc4e5916a2f3916ba15b4e9b4b6ef2d`
+- Dispute milestone 2: `a079a4da0b50381160ff9c8deba6d74e7e0a34c8a7783a59e7506aaeed3f9507`
+- Resolve 60/40: `9b84f02d619d9e3807ceae8728584375a1bdbd93648af5c0a4b8120e101c43ce`
 
 Contract wasm hash: `fb7ce6cd0b73bd5d2f57f13802e39d6a9cc08f761c0cadbcec8e7a26744666c3`. The web page refuses to
 render a job whose contract code does not match this hash.

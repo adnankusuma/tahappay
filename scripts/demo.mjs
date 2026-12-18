@@ -34,6 +34,28 @@ import {
   hash,
 } from "@stellar/stellar-sdk";
 
+// Error text can carry words the RPC chose, and those words can
+// carry terminal control sequences or direction overrides that
+// rewrite what the person running the demo sees. Strip control
+// characters other than tab and newline, and the bidi override
+// and isolate characters, before anything untrusted is printed.
+function cleanForTerminal(text) {
+  return String(text).replace(
+    /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g,
+    "",
+  );
+}
+// Every failure, refusal or RPC answer alike, leaves through
+// here, so no error path prints raw text the other side picked.
+for (const event of ["uncaughtException", "unhandledRejection"]) {
+  process.on(event, (err) => {
+    // The SDK throws some RPC failures as plain objects carrying
+    // a message rather than an Error, so fall through the shapes
+    // before giving up on readable text.
+    console.error(cleanForTerminal(err?.stack ?? err?.message ?? err));
+    process.exit(1);
+  });
+}
 // Matches the engines range in package.json. A locked dependency
 // does not accept Node 23, so 23 is refused here with the same
 // boundary npm ci enforces, instead of failing later inside it.
@@ -62,6 +84,28 @@ if (rpcUrl.username || rpcUrl.password) {
 // off in Node; setting the variable to 1 leaves it on and is fine.
 if ("NODE_EXTRA_CA_CERTS" in process.env) {
   throw new Error("refusing to run with NODE_EXTRA_CA_CERTS set; unset it and try again");
+}
+// The same planted-trust problem wears other names. A system CA
+// store switched on by NODE_USE_SYSTEM_CA, a CA file or directory
+// named by SSL_CERT_FILE or SSL_CERT_DIR, and an OpenSSL config,
+// module, or engine path can each change which certificates are
+// trusted or load code into the TLS stack, so they are refused
+// too. NODE_USE_SYSTEM_CA set to 0 or empty does not switch
+// anything on and is left alone; any other value is refused.
+if (
+  process.env.NODE_USE_SYSTEM_CA !== undefined &&
+  process.env.NODE_USE_SYSTEM_CA !== "" &&
+  process.env.NODE_USE_SYSTEM_CA !== "0"
+) {
+  throw new Error("refusing to run with NODE_USE_SYSTEM_CA set; unset it and try again");
+}
+for (const name of [
+  "SSL_CERT_FILE", "SSL_CERT_DIR",
+  "OPENSSL_CONF", "OPENSSL_MODULES", "OPENSSL_ENGINES",
+]) {
+  if (name in process.env) {
+    throw new Error(`refusing to run with ${name} set; unset it and try again`);
+  }
 }
 // NODE_OPTIONS can preload code and change how Node itself runs,
 // and NODE_PATH can steer module resolution for the SDK
@@ -101,7 +145,14 @@ if (rpcUrl.protocol === "http:" && localRpc) {
 }
 const PASSPHRASE = Networks.TESTNET;
 const NATIVE_TOKEN_ID = Asset.native().contractId(PASSPHRASE);
-const server = new rpc.Server(RPC_URL, { timeout: 15000 });
+// The SDK refuses a plaintext RPC unless allowHttp is set. It is
+// set only for the local http case validated above, never for a
+// remote server, so the documented local exception works and
+// nothing wider opens with it.
+const server = new rpc.Server(RPC_URL, {
+  timeout: 15000,
+  allowHttp: rpcUrl.protocol === "http:" && localRpc,
+});
 // The RPC endpoint the user named is the one that answers. A
 // redirect would hand the requests, and the answers this script
 // signs against, to a different server, so the SDK client is told
@@ -642,7 +693,13 @@ if (BigInt(contractBalance) !== 0n) {
 }
 console.log("\nMilestone 1 Released, milestone 2 Resolved, contract balance zero.");
 console.log("\nFinal job state:");
-console.log(JSON.stringify(job, (_, v) => (typeof v === "bigint" ? v.toString() : v), 2));
+// The job came from the RPC, so its printed form goes through
+// the same cleaning as error text. JSON escaping already covers
+// control characters; the bidi overrides it leaves alone are
+// stripped here.
+console.log(cleanForTerminal(
+  JSON.stringify(job, (_, v) => (typeof v === "bigint" ? v.toString() : v), 2),
+));
 console.log(
   `\nExplorer: https://stellar.expert/explorer/testnet/contract/${contractId}`,
 );

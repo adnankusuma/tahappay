@@ -65,7 +65,22 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22.12.0
-      - run: npm ci
+      # The install must not run dependency scripts, and must
+      # refuse a Node outside the engines range. Both settings
+      # live in .npmrc, and the flag repeats the first one, so
+      # deleting either copy is caught here or still covered.
+      # The .gitignore lines keep build output, dependencies,
+      # and local secret-shaped files out of the tree.
+      - name: Guard files carry their settings
+        run: |
+          grep -qx 'ignore-scripts=true' .npmrc
+          grep -qx 'engine-strict=true' .npmrc
+          for line in 'target/' 'node_modules/' '.env' '.stellar/' '.cargo/'; do
+            grep -qxF "$line" .gitignore || {
+              echo ".gitignore is missing the $line line" >&2; exit 1
+            }
+          done
+      - run: npm ci --ignore-scripts
       # The vendored browser bundle must be the exact dist file of
       # the locked SDK version, not a copy that drifted.
       - name: Vendored SDK matches the locked package
@@ -109,6 +124,19 @@ jobs:
           echo "built:  $built"
           echo "pinned: $pinned"
           test "$built" = "$pinned"
+      # The build just ran code from the checkout. If a build
+      # script rewrote a tracked file, the guard exercises below
+      # would run on rewritten files instead of the pushed ones,
+      # so the tree must be clean first. Build output and
+      # dependencies are the only allowed leftovers.
+      - name: Tree is clean after the build
+        run: |
+          dirty=$(git status --porcelain | grep -vE '^.. (target|node_modules)/' || true)
+          if [ -n "$dirty" ]; then
+            echo "working tree changed during the build:" >&2
+            printf '%s\n' "$dirty" >&2
+            exit 1
+          fi
 
       # The recorded demo contract id is copied into the README,
       # the submission text, and the web page prefill. All three
@@ -137,7 +165,9 @@ jobs:
           cp scripts/demo.mjs "$guard_dir/nested/demo.mjs"
           run_demo() {
             env -u NODE_EXTRA_CA_CERTS -u NODE_TLS_REJECT_UNAUTHORIZED \
-              -u NODE_OPTIONS -u NODE_PATH \
+              -u NODE_OPTIONS -u NODE_PATH -u NODE_USE_SYSTEM_CA \
+              -u SSL_CERT_FILE -u SSL_CERT_DIR \
+              -u OPENSSL_CONF -u OPENSSL_MODULES -u OPENSSL_ENGINES \
               -u http_proxy -u https_proxy -u all_proxy \
               -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u RPC_URL \
               "$@" node "$guard_dir/nested/demo.mjs" 2>&1
@@ -172,12 +202,181 @@ jobs:
           expect_refusal "NODE_EXTRA_CA_CERTS" NODE_EXTRA_CA_CERTS=/tmp/planted-ca.pem
           expect_refusal "NODE_OPTIONS" NODE_OPTIONS=--max-old-space-size=64
           expect_refusal "NODE_PATH" NODE_PATH=/tmp/planted-modules
+          expect_refusal "NODE_USE_SYSTEM_CA=1" NODE_USE_SYSTEM_CA=1
+          expect_refusal "SSL_CERT_FILE" SSL_CERT_FILE=/dev/null
+          expect_refusal "SSL_CERT_DIR" SSL_CERT_DIR=/tmp
+          expect_refusal "OPENSSL_CONF" OPENSSL_CONF=/dev/null
+          expect_refusal "OPENSSL_MODULES" OPENSSL_MODULES=/tmp
+          expect_refusal "OPENSSL_ENGINES" OPENSSL_ENGINES=/tmp
           expect_refusal "proxy with plaintext local RPC" \
             https_proxy=http://127.0.0.1:9 RPC_URL=http://127.0.0.1:8000
           expect_allowed "proxy with the default https RPC" \
             https_proxy=http://127.0.0.1:9
           expect_allowed "NODE_TLS_REJECT_UNAUTHORIZED=1" NODE_TLS_REJECT_UNAUTHORIZED=1
+          expect_allowed "NODE_USE_SYSTEM_CA=0" NODE_USE_SYSTEM_CA=0
+          expect_allowed "NODE_USE_SYSTEM_CA empty" NODE_USE_SYSTEM_CA=
+          # A plaintext local RPC is the one documented http
+          # exception. It must get past the SDK client setup and
+          # reach the wasm read; without allowHttp for this case
+          # the client constructor throws before that.
+          expect_allowed "plaintext local RPC without a proxy" \
+            RPC_URL=http://127.0.0.1:8000
           rm -rf "$guard_dir"
+          # The services and network the demo names are pinned in
+          # the file. Deleting or repointing one must fail here,
+          # and every fetch the demo makes itself refuses
+          # redirects, three call sites in all.
+          grep -qF 'Networks.TESTNET' scripts/demo.mjs
+          grep -qF 'https://soroban-testnet.stellar.org' scripts/demo.mjs
+          grep -qF 'https://horizon-testnet.stellar.org' scripts/demo.mjs
+          grep -qF 'https://friendbot.stellar.org' scripts/demo.mjs
+          test "$(grep -c 'redirect: "error"' scripts/demo.mjs)" = 3
+      # The demo against a local stub server, still no network
+      # beyond loopback. The stub answers the account reads so
+      # the demo reaches its first simulation call, then either
+      # redirects, which must never be followed, or fails with
+      # terminal control and direction override characters in
+      # the error text, which must not reach the output. The
+      # demo copy points friendbot at the stub, because the
+      # shipped address is hardcoded https and the account step
+      # comes before any RPC call; everything else in the copy
+      # runs exactly as written, and the replacement is asserted
+      # so a changed friendbot address fails here instead of
+      # quietly reaching the real service.
+      - name: JavaScript demo against a local stub
+        run: |
+          stub_dir=$(mktemp -d "$PWD/.stub-check.XXXXXX")
+          mkdir -p "$stub_dir/nested" "$stub_dir/target/wasm32v1-none/release"
+          cp target/wasm32v1-none/release/tahappay.wasm \
+            "$stub_dir/target/wasm32v1-none/release/tahappay.wasm"
+          cat > "$stub_dir/stub.mjs" <<'STUB'
+          import { createServer } from "node:http";
+          import { readFileSync, writeFileSync } from "node:fs";
+          import { xdr } from "@stellar/stellar-sdk";
+          const modeFile = process.env.STUB_MODE_FILE;
+          const hitFile = process.env.STUB_HIT_FILE;
+          function accountEntry(keyB64) {
+            const key = xdr.LedgerKey.fromXdr(keyB64, "base64");
+            const entry = new xdr.AccountEntry({
+              accountId: key.account.accountId,
+              balance: xdr.Int64.fromString("10000000000"),
+              seqNum: xdr.Int64.fromString("100"),
+              numSubEntries: 0,
+              inflationDest: null,
+              flags: 0,
+              homeDomain: "",
+              thresholds: Buffer.from([1, 0, 0, 0]),
+              signers: [],
+              ext: xdr.AccountEntryExt.v0(),
+            });
+            return xdr.LedgerEntryData.account(entry).toXdr("base64");
+          }
+          const server = createServer((req, res) => {
+            const mode = readFileSync(modeFile, "utf8").trim();
+            if (req.url.startsWith("/redirected")) {
+              writeFileSync(hitFile, "hit");
+              res.writeHead(200, { "content-type": "text/plain" });
+              res.end("redirect target reached");
+              return;
+            }
+            if (req.method === "GET") {
+              if (mode === "friendbot-redirect") {
+                res.writeHead(302, { location: "/redirected" });
+                res.end();
+                return;
+              }
+              res.writeHead(200, { "content-type": "text/plain" });
+              res.end("ok");
+              return;
+            }
+            let body = "";
+            req.on("data", (chunk) => { body += chunk; });
+            req.on("end", () => {
+              if (mode === "rpc-redirect") {
+                res.writeHead(302, { location: "/redirected" });
+                res.end();
+                return;
+              }
+              const call = JSON.parse(body);
+              res.writeHead(200, { "content-type": "application/json" });
+              if (call.method === "getLedgerEntries") {
+                const key = call.params.keys[0];
+                res.end(JSON.stringify({
+                  jsonrpc: "2.0", id: call.id,
+                  result: {
+                    entries: [{ key, xdr: accountEntry(key), lastModifiedLedgerSeq: 1 }],
+                    latestLedger: 100,
+                  },
+                }));
+                return;
+              }
+              res.end(JSON.stringify({
+                jsonrpc: "2.0", id: call.id,
+                error: { code: -32600, message: "hostile \u001b[31mRED\u202eevil\u0007" },
+              }));
+            });
+          });
+          server.listen(0, "127.0.0.1", () => {
+            writeFileSync(process.env.STUB_PORT_FILE, String(server.address().port));
+          });
+          STUB
+          echo hostile > "$stub_dir/mode"
+          STUB_MODE_FILE="$stub_dir/mode" STUB_HIT_FILE="$stub_dir/hit" \
+            STUB_PORT_FILE="$stub_dir/port" node "$stub_dir/stub.mjs" &
+          stub_pid=$!
+          trap 'kill "$stub_pid" 2>/dev/null || true; rm -rf "$stub_dir"' EXIT
+          for i in $(seq 1 50); do
+            [ -s "$stub_dir/port" ] && break
+            sleep 0.1
+          done
+          test -s "$stub_dir/port"
+          port=$(cat "$stub_dir/port")
+          cp scripts/demo.mjs "$stub_dir/nested/demo.mjs"
+          sed -i "s|https://friendbot.stellar.org/|http://127.0.0.1:$port/|" \
+            "$stub_dir/nested/demo.mjs"
+          grep -qF "http://127.0.0.1:$port/" "$stub_dir/nested/demo.mjs"
+          if grep -qF 'friendbot.stellar.org' "$stub_dir/nested/demo.mjs"; then
+            echo "friendbot address was not pointed at the stub" >&2; exit 1
+          fi
+          run_stub() {
+            env -u NODE_EXTRA_CA_CERTS -u NODE_TLS_REJECT_UNAUTHORIZED \
+              -u NODE_OPTIONS -u NODE_PATH -u NODE_USE_SYSTEM_CA \
+              -u SSL_CERT_FILE -u SSL_CERT_DIR \
+              -u OPENSSL_CONF -u OPENSSL_MODULES -u OPENSSL_ENGINES \
+              -u http_proxy -u https_proxy -u all_proxy \
+              -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
+              RPC_URL="http://127.0.0.1:$port/rpc" \
+              node "$stub_dir/nested/demo.mjs" 2>&1
+          }
+          expect_stub_failure() {
+            label="$1"; mode="$2"
+            echo "$mode" > "$stub_dir/mode"
+            rm -f "$stub_dir/hit"
+            if out=$(run_stub); then
+              echo "$label: expected failure, run succeeded" >&2; exit 1
+            fi
+            if [ -e "$stub_dir/hit" ]; then
+              echo "$label: redirect was followed" >&2; exit 1
+            fi
+            echo "$label: failed without following a redirect"
+          }
+          expect_stub_failure "RPC redirect" rpc-redirect
+          expect_stub_failure "friendbot redirect" friendbot-redirect
+          echo hostile > "$stub_dir/mode"
+          if out=$(run_stub); then
+            echo "hostile error: expected failure, run succeeded" >&2; exit 1
+          fi
+          printf '%s\n' "$out" | grep -q 'RED' || {
+            echo "hostile error: cleaned error text missing:" >&2
+            printf '%s\n' "$out" >&2; exit 1
+          }
+          if printf '%s' "$out" | grep -q "$(printf '\033')"; then
+            echo "hostile error: escape character reached the output" >&2; exit 1
+          fi
+          if printf '%s' "$out" | grep -q "$(printf '\342\200\256')"; then
+            echo "hostile error: direction override reached the output" >&2; exit 1
+          fi
+          echo "hostile error: printed cleaned"
       # The shell demo guards, exercised against a fake Stellar
       # CLI so nothing touches the network or a real identity.
       # Planted build and network variables must not reach the
@@ -215,7 +414,9 @@ jobs:
               ;;
             *"get_job"*)
               deadline=$(cat "$FAKE_STELLAR_LOG.deadline")
-              if [ -e "$FAKE_STELLAR_LOG.final" ]; then
+              if [ "${FAKE_TERMS:-}" = "wrong" ]; then
+                printf '{"payer":"GCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC","freelancer":"GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB","token":"CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","total":"100000000","funded":false,"review_window":"3600","deadline":"%s","fund_by":"%s","milestones":[{"amount":"30000000","state":"Pending"},{"amount":"70000000","state":"Pending"}]}\n' "$deadline" "$deadline"
+              elif [ -e "$FAKE_STELLAR_LOG.final" ]; then
                 printf '{"payer":"GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","freelancer":"GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB","token":"CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","total":"100000000","funded":true,"review_window":"3600","deadline":"%s","fund_by":"%s","milestones":[{"amount":"30000000","state":"Released"},{"amount":"70000000","state":"Resolved"}]}\n' "$deadline" "$deadline"
               else
                 : > "$FAKE_STELLAR_LOG.final"
@@ -278,15 +479,34 @@ jobs:
           # passphrase, and every invoke an explicit --send, so
           # deleting a flag from any one call fails here. The
           # resolve call must name the second signer by identity.
+          # The same goes for the config directory on every call,
+          # the network name and no-cache on the calls that take
+          # them, and the exact fee caps: a raised cap is a
+          # weakened guard, not a tuning change.
           grep -q '^contract deploy ' "$log"
-          awk '/^contract (id asset|deploy|invoke) / && ($0 !~ /--rpc-url https:\/\/soroban-testnet\.stellar\.org/ || $0 !~ /--network-passphrase Test SDF Network ; September 2015/) { bad = 1 } END { exit bad }' "$log" || {
-            echo "a network call is missing the pinned RPC or passphrase:" >&2
+          awk '/^contract (id asset|deploy|invoke) / && ($0 !~ /--rpc-url https:\/\/soroban-testnet\.stellar\.org/ || $0 !~ /--network-passphrase Test SDF Network ; September 2015/ || $0 !~ /--network testnet( |$)/) { bad = 1 } END { exit bad }' "$log" || {
+            echo "a network call is missing the pinned RPC, passphrase, or network:" >&2
+            cat "$log" >&2; exit 1
+          }
+          awk '$0 !~ /--config-dir [^ ]*\/\.config\/stellar( |$)/ { bad = 1 } END { exit bad }' "$log" || {
+            echo "a CLI call is missing the pinned config directory:" >&2
+            cat "$log" >&2; exit 1
+          }
+          awk '/^contract (deploy|invoke) / && $0 !~ /--no-cache( |$)/ { bad = 1 } END { exit bad }' "$log" || {
+            echo "a deploy or invoke call is missing --no-cache:" >&2
+            cat "$log" >&2; exit 1
+          }
+          awk '/^contract deploy / && ($0 !~ /--inclusion-fee 100000( |$)/ || $0 !~ /--resource-fee 500000000( |$)/) { bad = 1 } /^contract invoke / && ($0 !~ /--inclusion-fee 100000( |$)/ || $0 !~ /--resource-fee 50000000( |$)/) { bad = 1 } END { exit bad }' "$log" || {
+            echo "a deploy or invoke call is missing its fee caps:" >&2
             cat "$log" >&2; exit 1
           }
           awk '/^contract invoke / && $0 !~ /--send (yes|no) / { bad = 1 } END { exit bad }' "$log" || {
             echo "an invoke call is missing an explicit --send:" >&2
             cat "$log" >&2; exit 1
           }
+          # The timeout wrapper must escalate to KILL, so a CLI
+          # that ignores TERM still dies at the limit.
+          grep -qF '"$TIMEOUT_BIN" -k 10s' scripts/demo.sh
           grep -q -- '--send yes' "$log"
           grep -q -- '--send no' "$log"
           grep 'resolve --index 1' "$log" | grep -q -- '--sign-with-key freelancer' || {
@@ -333,4 +553,41 @@ jobs:
           : > "$copy_root/repo/.cargo/config.toml"
           expect_shell_refusal "repo .cargo/config.toml" "could redirect the build; refusing"
           rm -rf "$copy_root"
+          # A built wasm that is not the published one must stop
+          # the script before deploy, and deployed terms that do
+          # not match the demo must stop it before funding.
+          # Deleting either check lets the fake run succeed, or
+          # reach the forbidden call, and fails here.
+          run_fake() {
+            env PATH="$fake_dir:$PATH" FAKE_STELLAR_LOG="$log" \
+              "$@" bash scripts/demo.sh 2>&1
+          }
+          printf 'not the published wasm' > "$fake_dir/wrong.wasm"
+          calls_before=$(wc -l < "$log")
+          if out=$(run_fake FAKE_WASM="$fake_dir/wrong.wasm"); then
+            echo "wrong wasm: expected refusal, run succeeded" >&2; exit 1
+          fi
+          printf '%s\n' "$out" | grep -qF "does not match the published" || {
+            echo "wrong wasm: expected a hash mismatch refusal, got:" >&2
+            printf '%s\n' "$out" >&2; exit 1
+          }
+          tail -n "+$((calls_before + 1))" "$log" > "$fake_dir/delta"
+          if grep -q '^contract deploy ' "$fake_dir/delta"; then
+            echo "wrong wasm: deploy ran despite the hash mismatch" >&2; exit 1
+          fi
+          echo "wrong wasm: refused before deploy"
+          cp "$fake_dir/tahappay.wasm" target/wasm32v1-none/release/tahappay.wasm
+          calls_before=$(wc -l < "$log")
+          if out=$(run_fake FAKE_WASM="$fake_dir/tahappay.wasm" FAKE_TERMS=wrong); then
+            echo "wrong terms: expected refusal, run succeeded" >&2; exit 1
+          fi
+          printf '%s\n' "$out" | grep -qF "terms check failed" || {
+            echo "wrong terms: expected a terms refusal, got:" >&2
+            printf '%s\n' "$out" >&2; exit 1
+          }
+          tail -n "+$((calls_before + 1))" "$log" > "$fake_dir/delta"
+          if grep -q -- '-- fund$' "$fake_dir/delta"; then
+            echo "wrong terms: funding ran despite the terms mismatch" >&2; exit 1
+          fi
+          echo "wrong terms: refused before funding"
           rm -rf "$fake_dir"

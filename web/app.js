@@ -23,11 +23,20 @@
     .every((value) => value !== undefined && value !== null) &&
     typeof rpc?.Server === "function" &&
     typeof rpc?.Api?.isSimulationError === "function" &&
+    typeof rpc?.Api?.isSimulationRestore === "function" &&
+    typeof rpc?.Server?.prototype?.getLedgerEntries === "function" &&
+    typeof rpc?.Server?.prototype?.simulateTransaction === "function" &&
+    typeof rpc?.Server?.prototype?.getLatestLedger === "function" &&
     typeof Contract === "function" &&
+    typeof Contract?.prototype?.call === "function" &&
     typeof TransactionBuilder === "function" &&
+    typeof TransactionBuilder?.prototype?.addOperation === "function" &&
+    typeof TransactionBuilder?.prototype?.setTimeout === "function" &&
+    typeof TransactionBuilder?.prototype?.build === "function" &&
     typeof Account === "function" &&
     typeof scValToNative === "function" &&
-    typeof Networks?.TESTNET === "string" && Networks.TESTNET.length > 0 &&
+    typeof BASE_FEE === "string" && /^[1-9]\d*$/.test(BASE_FEE) &&
+    Networks?.TESTNET === "Test SDF Network ; September 2015" &&
     typeof Address === "function" &&
     typeof Address?.fromString === "function" &&
     typeof Address?.prototype?.toScAddress === "function" &&
@@ -135,9 +144,12 @@
     if (deadline === null || deadline <= 0 ||
         deadline > deadlineBound) return null;
     const fundBy = asCount(job.fund_by);
-    // The deadline is at most five years after creation, so a
-    // fund-by or submission time at or below five years before the
-    // deadline predates anything the contract can have produced.
+    // The deadline is at most five years after creation, so five
+    // years before the deadline is at or before creation. The
+    // fund-by time sits strictly after creation, so it must clear
+    // that bound strictly. A submission can land in the creation
+    // second itself, when the deadline is exactly five years out,
+    // so equality is allowed there and only below is refused.
     const earliest = deadline - 5 * 365 * 24 * 3600;
     if (fundBy === null || fundBy <= earliest || fundBy > deadline) return null;
     if (!Array.isArray(job.milestones)) return null;
@@ -172,7 +184,7 @@
         const submittedBound = ledgerTime !== null && ledgerTime !== undefined
           ? ledgerTime + 60
           : readerNow + 366 * 86400;
-        if (submittedAt <= earliest || submittedAt >= deadline ||
+        if (submittedAt < earliest || submittedAt >= deadline ||
             submittedAt > submittedBound) return null;
         // Milestones are delivered in order, so submission times
         // never go backwards along the list.
@@ -333,6 +345,17 @@
     return err;
   }
 
+  // A simulation that answers with a restore preamble means the
+  // storage it touched has archived. The return value beside it
+  // is not a reading of a live job, so it is refused as archived
+  // rather than rendered or mistaken for a plain failure.
+  function archived() {
+    return refused(
+      "Part of that job has archived on chain and needs a restore " +
+      "before it can be read.",
+    );
+  }
+
   function ledgerMoved() {
     return refused(
       "The ledger moved during that lookup, so the readings may not " +
@@ -360,11 +383,23 @@
   // near zero, before Stellar existed, in milliseconds instead
   // of seconds, or far ahead of the reader clock. Those fall
   // back to the labelled reader-clock checks instead of driving
-  // the time verdicts. The far-future margin is a year, the same
-  // loosening the reader-clock bounds get, so a reader clock a
-  // little behind does not throw a real close time away.
+  // the time verdicts. The header must name the same ledger the
+  // reply claims, sequence for sequence, or the close time could
+  // belong to some other ledger than the readings it is checked
+  // against. The far-future margin is five years: with the
+  // sequence and the duplicate closeTime field both agreeing, a
+  // close time well ahead of the reader clock says more about
+  // that clock being set far behind than about the reply, and a
+  // year of margin refused real jobs on such a clock. Five years
+  // still throws away the millisecond-scale garbage, which lands
+  // tens of thousands of years out.
   function ledgerCloseTime(latest) {
     const header = latest?.headerXdr;
+    const headerSeq =
+      typeof header?.ledgerSeq === "function" ? header.ledgerSeq() : header?.ledgerSeq;
+    if (!Number.isSafeInteger(latest?.sequence) || headerSeq !== latest.sequence) {
+      return null;
+    }
     const scpValue =
       typeof header?.scpValue === "function" ? header.scpValue() : header?.scpValue;
     const rawCloseTime = scpValue?.closeTime;
@@ -383,7 +418,7 @@
       }
     }
     const readerNow = Math.floor(Date.now() / 1000);
-    if (closeTime < 1_400_000_000 || closeTime > readerNow + 366 * 86400) {
+    if (closeTime < 1_400_000_000 || closeTime > readerNow + 5 * 366 * 86400) {
       return null;
     }
     return closeTime;
@@ -472,6 +507,9 @@
         return server.simulateTransaction(tx);
       };
       const sim = await readJob();
+      if (rpc.Api.isSimulationRestore(sim)) {
+        throw archived();
+      }
       if (rpc.Api.isSimulationError(sim)) {
         throw new Error(sim.error);
       }
@@ -517,6 +555,9 @@
       const balanceSim = await server.simulateTransaction(balanceTx);
       if (seq !== lookupSeq) return;
       checkLedger(balanceSim.latestLedger, sim.latestLedger);
+      if (rpc.Api.isSimulationRestore(balanceSim)) {
+        throw archived();
+      }
       if (rpc.Api.isSimulationError(balanceSim)) {
         throw refused(
           "Refused: the token balance could not be read, so the escrow cannot be checked.",
@@ -549,6 +590,7 @@
         const again = await readJob();
         if (seq !== lookupSeq) return;
         checkLedger(again.latestLedger, balanceSim.latestLedger);
+        if (rpc.Api.isSimulationRestore(again)) throw archived();
         if (rpc.Api.isSimulationError(again)) throw ledgerMoved();
         const rechecked = validateJob(scValToNative(again.result.retval), contractId, ledgerTime);
         const sameStates = rechecked && rechecked.funded === checked.funded &&
