@@ -183,18 +183,34 @@ identities named `payer` and `freelancer`:
 ```bash
 stellar keys generate payer --network testnet --fund
 stellar keys generate freelancer --network testnet --fund
-env -u SHELLOPTS -u BASHOPTS -u PS4 -u BASH_XTRACEFD -u ENV -u POSIXLY_CORRECT PATH=/usr/local/bin:/usr/bin:/bin bash scripts/demo.sh
+env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$HOME" bash scripts/demo.sh
 ```
 
 Run it exactly like that, adjusting only the `PATH` directories
-to where the Stellar CLI and Python 3 actually live. The unset
-list matters: bash applies `SHELLOPTS` and `BASHOPTS` from the
-environment, and starts tracing with the `PS4` prompt and
-`BASH_XTRACEFD` descriptor it was handed, before the first line
-of the script runs, and the trace prompt is expanded for the
-first command as well. Code inside the script cannot undo that
-first trace expansion or options already applied to reading its
-opening lines, so the clean invocation is the real guard. The
+to where the Stellar CLI and Python 3 actually live. The empty
+environment matters, and only `PATH` and `HOME` are passed in,
+because those are the two things the script legitimately
+needs from the calling shell: `PATH` to find the programs it
+resolves and prints, and `HOME`, which it checks against the
+passwd entry before cargo, rustup, and the CLI cache follow
+it. Everything else is left behind, including the variables
+bash acts on before the first line of the script runs:
+`SHELLOPTS` and `BASHOPTS`, which bash applies from the
+environment, the `PS4` prompt and `BASH_XTRACEFD` descriptor
+it starts tracing with, with the trace prompt expanded for
+the first command as well, `ENV` and `POSIXLY_CORRECT`, and
+`BASH_ENV`, which names a file bash sources before the script.
+It also leaves behind the families no unset list can name by
+wildcard: functions imported through the environment as
+`BASH_FUNC_...` entries, which are defined before the first
+line and could shadow the programs the script runs, and the
+dynamic loader families `LD_...` and `DYLD_...`, which act on
+the shell itself before it starts. Code inside the script
+cannot undo that first trace expansion, options already
+applied to reading its opening lines, a sourced `BASH_ENV`
+file, an imported function, or loader settings already
+applied to the shell, so the clean invocation is the real
+guard. The
 script also normalizes its shell options at the top, tracing
 off, posix mode and the pattern and glob options off, aliases
 and traps cleared, as a second layer for a run that skipped
@@ -207,7 +223,11 @@ can be checked.
 
 The shell demo needs Stellar CLI 30.1.0, the version the recorded
 run used, and Python 3, which it uses to read the passwd entry and
-to check the job terms the CLI returns. Generate the identities
+to check the job terms the CLI returns. The script asks the CLI
+for its version before any other CLI call, prints the version
+line, and refuses to run with any other version, so the flags
+and output shapes it relies on are the ones that version
+produces. Generate the identities
 from a normal shell, with no `XDG_CONFIG_HOME` set, so they land
 in `.config/stellar` under your account home directory; that is
 where the script reads them from, by an explicit config directory
@@ -252,14 +272,14 @@ wasm hash does not match the published pin.
 
 A run from 18 December 2026, if you would rather inspect than deploy:
 
-- Contract: `CCIZ3MXJVF4LYY7DUE32NCEV57DSHDPPTA2XLQQ6BXWEUOFM4AWHZW3D`
-- Deploy: `654d8b61d1e8708a94062899596f92c4c9a821dd027a39ee0d80bffc4fa00a0b`
-- Fund: `dac8166c57fbd4d0dd412a860565072866d504cc03b7c480e4ddeb6f9304f48c`
-- Submit milestone 1: `3fe69b7660a333a6f851ccc33d25c9121a3f6a0bf5fc67bf734c6071dbf5dbf9`
-- Approve milestone 1: `97f4b9b4e8259f5d0b3bc5da29d99a2eff006f16cdc98690471b52042f28b70c`
-- Submit milestone 2: `ded54f81319acc352800abe09f90f1f37d956cb4e0ab5740704b2f2b1c65933e`
-- Dispute milestone 2: `eccbcfa1f5028e408308574edbcf8dc75d8e9499a3c832da961f4a729603c892`
-- Resolve 60/40: `24d7e5b3c3b387ba3db4b0a6929984953cd5757c0066eacca75f583d03f0eb3f`
+- Contract: `CBVMZZCNS3Y2N7IGFWYQPJ3ABO4XMIPLDM6FBX56YRD2Y6TIAH76DQLK`
+- Deploy: `04b869b89e6a925e4ac008ba0e0655011407b928f13010cfec55167987a49b9a`
+- Fund: `011cb4569a8fa3a36f72a9ff887447f67c2ab183bcd7f0c29a9e38454c9f10f3`
+- Submit milestone 1: `040f4c9e8100fe3dee50c9d182008308dcf983ab52819894cb3503c916faef5e`
+- Approve milestone 1: `425e8b098968a6235bba36f102897170127ede805558268569fde3567dd68a5d`
+- Submit milestone 2: `9f64f4a890b93702986dbbf6ef233c9d9643a45dafe6b9a8c004c36d2556d57e`
+- Dispute milestone 2: `0ddf6e5641d95fe7104eceecb47dc8dafe868ec610df0248c4cf2dff54f4f418`
+- Resolve 60/40: `378c3b79af5aec148bd379f3cb0085402445cf70c73148bdb8dd842f7ed8287d`
 
 Contract wasm hash: `0c4eaa56dea78a701a7874f9ef7a73e2700d91416bf298a201006f278b3f9c08`. The web page refuses to
 render a job whose contract code does not match this hash.
@@ -369,14 +389,22 @@ python3 -m http.server --directory web 8000
   them against Horizon.
 - The shell demo refuses relative or empty `PATH` entries,
   `BASH_ENV`, and functions imported through the environment,
-  and prints every program it resolved, but the absolute `PATH`
-  directories are still the caller's choice: run it with the
-  clean invocation above and check the printed paths. Shell
-  options handed in through `SHELLOPTS` and `BASHOPTS`, and a
-  trace prompt handed in through `PS4`, act before the first
-  line of the script, so only unsetting them in the calling
-  shell keeps them out entirely; the normalization at the top
-  of the script is a second layer, not a substitute.
+  and prints every program it resolved and the Stellar CLI
+  version it found, but the absolute `PATH` directories are
+  still the caller's choice: run it with the clean invocation
+  above and check the printed paths and version. That
+  invocation starts from an empty environment with only `PATH`
+  and `HOME` passed in, because shell options handed in
+  through `SHELLOPTS` and `BASHOPTS`, a trace prompt handed in
+  through `PS4`, a `BASH_ENV` file, functions imported as
+  `BASH_FUNC_...` entries, and the `LD_...` and `DYLD_...`
+  loader families all act before the first line of the script,
+  and the families cannot be unset by wildcard, so only
+  starting empty keeps them out entirely; the normalization
+  and refusals at the top of the script are a second layer,
+  not a substitute. Anything else the calling shell had set,
+  proxy variables included, does not reach the demo under that
+  invocation.
 - The shell demo refuses to run when `HOME` differs from the
   passwd-entry home, which is a real limitation in containers and
   SSO setups where the two legitimately disagree.

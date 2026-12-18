@@ -208,7 +208,7 @@ jobs:
           readme=$(sed -n 's/^- Contract: `\([A-Z2-7]\{56\}\)`.*/\1/p' README.md)
           submission=$(sed -n 's/^\([A-Z2-7]\{56\}\)$/\1/p' SUBMISSION.md)
           web=$(sed -n 's/.*value="\([A-Z2-7]\{56\}\)".*/\1/p' web/index.html)
-          pinned=CCIZ3MXJVF4LYY7DUE32NCEV57DSHDPPTA2XLQQ6BXWEUOFM4AWHZW3D
+          pinned=CBVMZZCNS3Y2N7IGFWYQPJ3ABO4XMIPLDM6FBX56YRD2Y6TIAH76DQLK
           echo "README:        $readme"
           echo "SUBMISSION.md: $submission"
           echo "web prefill:   $web"
@@ -371,8 +371,16 @@ jobs:
       # which must not reach the output, make Horizon disagree
       # with the RPC on the result meta or result, drop those
       # fields, tamper with the event alone, hand back an auth
-      # entry for the wrong call, a fee over the cap, resources
-      # over the ceiling, a latest ledger Horizon disagrees
+      # entry for the wrong call, a source-account entry whose
+      # sub-invocation is a transfer on the wrong contract or
+      # not a transfer at all (and the legitimate native
+      # transfer shape, which must pass), a duplicate auth
+      # entry, archived footprint indexes over the ceiling (and
+      # a small count, which must pass), a fee over the cap,
+      # resources over the ceiling, a header whose sequence
+      # disagrees with the reply, a send status that is not
+      # pending, a Horizon record marked unsuccessful, a
+      # latest ledger Horizon disagrees
       # with or whose header is stale, a send hash or envelope
       # that is not the one signed, a deployed contract id that
       # is not the derived one with meta and result agreeing on
@@ -427,7 +435,7 @@ jobs:
             });
             return xdr.LedgerEntryData.account(entry).toXdr("base64");
           }
-          function ledgerHeader(closeTime = now()) {
+          function ledgerHeader(closeTime = now(), seq = 100) {
             return new xdr.LedgerHeader({
               ledgerVersion: 23,
               previousLedgerHash: Buffer.alloc(32),
@@ -438,7 +446,7 @@ jobs:
               }),
               txSetResultHash: Buffer.alloc(32),
               bucketListHash: Buffer.alloc(32),
-              ledgerSeq: 100,
+              ledgerSeq: seq,
               totalCoins: xdr.Int64.fromString("1000"),
               feePool: xdr.Int64.fromString("0"),
               inflationSeq: 0,
@@ -466,9 +474,16 @@ jobs:
               evictedKeys: [], unused: [],
             })).toXdr("base64");
           }
-          function sorobanData(instructions = 0, resourceFee = "100000") {
+          function sorobanData(instructions = 0, resourceFee = "100000",
+              archivedCount = 0) {
             return new xdr.SorobanTransactionData({
-              ext: xdr.ExtensionPoint.v0(),
+              ext: archivedCount > 0
+                ? xdr.SorobanTransactionDataExt.resourceExt(
+                    new xdr.SorobanResourcesExtV0({
+                      archivedSorobanEntries:
+                        Array.from({ length: archivedCount }, (_, i) => i),
+                    }))
+                : xdr.SorobanTransactionDataExt.v0(),
               resources: new xdr.SorobanResources({
                 footprint: new xdr.LedgerFootprint({ readOnly: [], readWrite: [] }),
                 instructions, diskReadBytes: 0, writeBytes: 0,
@@ -644,6 +659,52 @@ jobs:
               }),
             }).toXdr("base64");
           }
+          // A source-account auth entry for the fund call, with
+          // one sub-invocation under it. The legitimate shape is
+          // the native token transfer the funding performs; the
+          // hostile shapes move the transfer to another contract
+          // or name a different function on the native token.
+          function contractFn(contractId, name, args = []) {
+            return xdr.SorobanAuthorizedFunction
+              .sorobanAuthorizedFunctionTypeContractFn(
+                new xdr.InvokeContractArgs({
+                  contractAddress: new Address(contractId).toScAddress(),
+                  functionName: name, args,
+                }));
+          }
+          function sourceAuth(subContract, subName) {
+            return new xdr.SorobanAuthorizationEntry({
+              credentials:
+                xdr.SorobanCredentials.sorobanCredentialsSourceAccount(),
+              rootInvocation: new xdr.SorobanAuthorizedInvocation({
+                function: contractFn(job.contractId, "fund"),
+                subInvocations: [new xdr.SorobanAuthorizedInvocation({
+                  function: contractFn(subContract, subName),
+                  subInvocations: [],
+                })],
+              }),
+            }).toXdr("base64");
+          }
+          // The correct freelancer auth entry for resolve, handed
+          // back twice in the duplicate mode. The first copy
+          // passes every check and is signed; only the duplicate
+          // check stops the second.
+          function resolveAuth() {
+            return new xdr.SorobanAuthorizationEntry({
+              credentials: xdr.SorobanCredentials.sorobanCredentialsAddress(
+                new xdr.SorobanAddressCredentials({
+                  address: new Address(job.freelancer).toScAddress(),
+                  nonce: xdr.Int64.fromString("1"),
+                  signatureExpirationLedger: 1000,
+                  signature: xdr.ScVal.scvVoid(),
+                })),
+              rootInvocation: new xdr.SorobanAuthorizedInvocation({
+                function: contractFn(job.contractId, "resolve",
+                  [u32(1), u32(6000)]),
+                subInvocations: [],
+              }),
+            }).toXdr("base64");
+          }
           // A valid envelope that is not the one the demo signed,
           // for the envelope mismatch mode.
           function dummyEnvelope() {
@@ -686,7 +747,7 @@ jobs:
                   return;
                 }
                 const body = {
-                  successful: true,
+                  successful: m !== "horizon-successful-false",
                   envelope_xdr: record.envelope,
                   result_xdr: record.result,
                   result_meta_xdr: record.meta,
@@ -739,15 +800,16 @@ jobs:
                 res.writeHead(200, { "content-type": "application/json" });
                 res.end(JSON.stringify({
                   jsonrpc: "2.0", id: call.id,
-                  error: { code: -32600, message: "hostile \u001b[31mRED\revil\u061c\u200b\u200c\u200d\u200e\u200f\u2028\u2029\u202e\u2060\u00ad\ufeff\u0007" },
+                  error: { code: -32600, message: "hostile \u001b[31mRED\revil\u061c\u200b\u200c\u200d\u200e\u200f\u2028\u2029\u202e\u2060\u00ad\ufeff\u0007\u{E0001}\u{E0020}\u{E007F}\u{FFF9}\u{FFFB}\u{206A}\u{206F}\u{180E}\u{034F}\u{FE00}\u{FE0F}\u{E0100}\u{E01EF}" },
                 }));
                 return;
               }
               if (call.method === "getLatestLedger") {
                 const closeTime = m === "stale-header" ? now() - 1000 : now();
+                const headerSeq = m === "header-sequence-mismatch" ? 101 : 100;
                 reply({
                   sequence: 100, protocolVersion: 23,
-                  headerXdr: ledgerHeader(closeTime).toXdr("base64"),
+                  headerXdr: ledgerHeader(closeTime, headerSeq).toXdr("base64"),
                   metadataXdr: metadataXdr(), closeTime,
                 });
                 return;
@@ -763,12 +825,29 @@ jobs:
                 // one call with a second signer.
                 const feeOver = m === "fee-over-cap" && method === "fund";
                 const resourcesOver = m === "resources-over-ceiling" && method === "fund";
-                const auth = m === "wrong-call-auth" && method === "resolve"
-                  ? [wrongCallAuth()] : [];
+                const nativeToken = Asset.native().contractId(Networks.TESTNET);
+                let auth = [];
+                if (m === "wrong-call-auth" && method === "resolve") {
+                  auth = [wrongCallAuth()];
+                } else if (m === "auth-duplicate" && method === "resolve") {
+                  auth = [resolveAuth(), resolveAuth()];
+                } else if (m === "source-auth-good" && method === "fund") {
+                  auth = [sourceAuth(nativeToken, "transfer")];
+                } else if (m === "source-auth-hostile-contract" &&
+                    method === "fund") {
+                  auth = [sourceAuth(job.contractId, "transfer")];
+                } else if (m === "source-auth-hostile-name" &&
+                    method === "fund") {
+                  auth = [sourceAuth(nativeToken, "balance")];
+                }
+                const archivedCount = method === "fund" &&
+                    m === "archived-65" ? 65
+                  : method === "fund" && m === "archived-small" ? 2 : 0;
                 reply({
                   transactionData: sorobanData(
                     resourcesOver ? 400000001 : 0,
-                    feeOver ? "600000000" : "100000"),
+                    feeOver ? "600000000" : "100000",
+                    archivedCount),
                   minResourceFee: feeOver ? "600000000" : "100000",
                   results: [{ auth, xdr: returnValueFor(tx).toXdr("base64") }],
                   latestLedger: 100,
@@ -789,7 +868,8 @@ jobs:
                   event: events[0].toXdr("base64"),
                 });
                 reply({
-                  status: "PENDING",
+                  status: m === "send-status-not-pending"
+                    ? "TRY_AGAIN_LATER" : "PENDING",
                   hash: m === "send-hash-mismatch" ? "0".repeat(64) : txHash,
                   latestLedger: 100, latestLedgerCloseTime: now(),
                 });
@@ -902,7 +982,12 @@ jobs:
           for seq in '\015' '\330\234' '\342\200\213' '\342\200\214' \
               '\342\200\215' '\342\200\216' '\342\200\217' \
               '\342\200\250' '\342\200\251' '\342\200\256' \
-              '\342\201\240' '\302\255' '\357\273\277'; do
+              '\342\201\240' '\302\255' '\357\273\277' \
+              '\363\240\200\201' '\363\240\200\240' \
+              '\363\240\201\277' '\357\277\271' '\357\277\273' \
+              '\342\201\252' '\342\201\257' '\341\240\216' \
+              '\315\217' '\357\270\200' '\357\270\217' \
+              '\363\240\204\200' '\363\240\207\257'; do
             if printf '%s' "$out" | grep -q "$(printf "$seq")"; then
               echo "hostile error: sequence $seq reached the output" >&2; exit 1
             fi
@@ -935,6 +1020,48 @@ jobs:
             "does not hash to the success hash"
           expect_stub_failure "wrong-call auth entry" wrong-call-auth \
             "refusing to sign auth entry"
+          # A source-account entry for fund carrying the native
+          # token transfer under it is the legitimate shape and
+          # the whole demo runs. The same entry with the transfer
+          # on another contract, or a non-transfer function on
+          # the native token, is refused before signing.
+          echo source-auth-good > "$stub_dir/mode"
+          if ! out=$(run_stub); then
+            echo "source-account native transfer: expected success, got:" >&2
+            printf '%s\n' "$out" >&2; exit 1
+          fi
+          printf '%s\n' "$out" | grep -qF \
+            "Milestone 1 Released, milestone 2 Resolved, contract balance zero." || {
+            echo "source-account native transfer: settled line missing:" >&2
+            printf '%s\n' "$out" >&2; exit 1
+          }
+          echo "source-account native transfer: succeeded"
+          expect_stub_failure "source-account transfer on other contract" \
+            source-auth-hostile-contract \
+            "refusing to sign auth entry with sub-invocations"
+          expect_stub_failure "source-account non-transfer sub-invocation" \
+            source-auth-hostile-name \
+            "refusing to sign auth entry with sub-invocations"
+          # Archived footprint indexes ride in the prepared
+          # resources. A small count is within the ceiling and
+          # the demo runs; 65 indexes pass the ceiling and the
+          # prepared transaction is refused before signing.
+          echo archived-small > "$stub_dir/mode"
+          if ! out=$(run_stub); then
+            echo "small archived count: expected success, got:" >&2
+            printf '%s\n' "$out" >&2; exit 1
+          fi
+          echo "small archived count: succeeded"
+          expect_stub_failure "archived entries over ceiling" archived-65 \
+            "prepared resources over ceiling"
+          expect_stub_failure "header sequence mismatch" \
+            header-sequence-mismatch "latest ledger sequence mismatch"
+          expect_stub_failure "duplicate auth entry" auth-duplicate \
+            "duplicate auth entry"
+          expect_stub_failure "send status not pending" \
+            send-status-not-pending "send not accepted"
+          expect_stub_failure "Horizon successful false" \
+            horizon-successful-false "Horizon does not confirm"
           expect_stub_failure "fee over cap" fee-over-cap \
             "prepared fee .* over cap"
           expect_stub_failure "resources over ceiling" resources-over-ceiling \
@@ -1026,10 +1153,13 @@ jobs:
       # The shell demo guards, exercised against a fake Stellar
       # CLI so nothing touches the network or a real identity.
       # Planted build and network variables must not reach the
-      # CLI, the planted rustc wrapper must never run, the build
-      # must go through the same cleaned-output wrapper as the
-      # network calls, and the approve and dispute calls must
-      # carry their proof hashes.
+      # CLI, the planted rustc wrapper must never run, the
+      # build stdout and stderr must both come back cleaned
+      # with the build status kept, a CLI that is not 30.1.0
+      # must be refused before any other CLI call, the
+      # documented empty-environment invocation must run on
+      # PATH and HOME alone, and the approve and dispute calls
+      # must carry their proof hashes.
       - name: Shell demo guards with a fake Stellar CLI
         run: |
           fake_dir=$(mktemp -d)
@@ -1045,6 +1175,8 @@ jobs:
           env | grep -E '^(STELLAR_|CARGO_|RUST|GIT_|OPENSSL_(CONF|MODULES|ENGINES)=|SSL_CERT_|XDG_(CONFIG_HOME|DATA_HOME|CACHE_HOME|STATE_HOME|RUNTIME_DIR|CONFIG_DIRS|DATA_DIRS)=|CDPATH=|TMPDIR=|GLOBIGNORE=|LD_[A-Za-z0-9_]*=|GLIBC_TUNABLES=|BASH_ENV=|BASH_FUNC_|DYLD_[A-Za-z0-9_]*=|(HOST_|TARGET_)?(CC|CXX|CPP|AS|AR|LD|RANLIB|STRIP|NM|OBJCOPY|OBJDUMP)=|(CC|CXX|CPP|AS|AR|LD|RANLIB|STRIP|NM|OBJCOPY|OBJDUMP)_FOR_BUILD=)' \
             | sed 's/^/LEAK /' >> "$FAKE_STELLAR_LOG" || true
           case "$*" in
+            "--version")
+              echo "stellar ${FAKE_CLI_VERSION:-30.1.0} (fake)" ;;
             *"keys address"*" payer")
               if [ "${FAKE_BAD_ADDRESS:-}" = "payer" ]; then
                 echo "not-an-address"
@@ -1066,7 +1198,11 @@ jobs:
                 echo "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
               fi ;;
             *"contract build"*)
-              printf 'fake build output \033[31mred\033[0m\revil\330\234\342\200\213\342\200\214\342\200\215\342\200\216\342\200\217\342\200\250\342\200\251\342\200\256\342\201\240\342\201\246\302\255\302\205\357\273\277\n' >&2
+              printf 'fake build stdout \033[31mred\033[0m\revil\330\234\342\200\213\342\200\214\342\200\215\342\200\216\342\200\217\342\200\250\342\200\251\342\200\256\342\201\240\342\201\246\302\255\302\205\357\273\277\363\240\200\201\363\240\200\240\363\240\201\277\357\277\271\357\277\273\342\201\252\342\201\257\341\240\216\315\217\357\270\200\357\270\217\363\240\204\200\363\240\207\257\n'
+              printf 'fake build output \033[31mred\033[0m\revil\330\234\342\200\213\342\200\214\342\200\215\342\200\216\342\200\217\342\200\250\342\200\251\342\200\256\342\201\240\342\201\246\302\255\302\205\357\273\277\363\240\200\201\363\240\200\240\363\240\201\277\357\277\271\357\277\273\342\201\252\342\201\257\341\240\216\315\217\357\270\200\357\270\217\363\240\204\200\363\240\207\257\n' >&2
+              if [ "${FAKE_BUILD_FAIL:-}" = "1" ]; then
+                exit 3
+              fi
               mkdir -p target/wasm32v1-none/release
               cp "$FAKE_WASM" target/wasm32v1-none/release/tahappay.wasm
               ;;
@@ -1198,16 +1334,29 @@ jobs:
           grep -qF 'LC_ALL=C' scripts/demo.sh
           # The documented clean invocation and the in-script
           # normalization that backs it up. Bash applies
-          # SHELLOPTS and BASHOPTS and expands the trace prompt
-          # before the first script line, so the README form is
-          # the guard and these lines are the second layer;
-          # deleting either must fail here.
-          grep -qF 'env -u SHELLOPTS -u BASHOPTS -u PS4 -u BASH_XTRACEFD -u ENV -u POSIXLY_CORRECT PATH=/usr/local/bin:/usr/bin:/bin bash scripts/demo.sh' README.md
+          # SHELLOPTS and BASHOPTS, expands the trace prompt,
+          # sources BASH_ENV, and defines imported BASH_FUNC_
+          # entries before the first script line, and the LD_
+          # and DYLD_ loader families act on the shell itself;
+          # none of those families can be unset by wildcard, so
+          # the README form starts from an empty environment
+          # with only PATH and HOME passed in. It is the guard
+          # and these lines are the second layer; deleting
+          # either must fail here.
+          grep -qF 'env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$HOME" bash scripts/demo.sh' README.md
           grep -qF 'set +x' scripts/demo.sh
           grep -qF 'unset BASH_XTRACEFD ENV POSIXLY_CORRECT' scripts/demo.sh
           grep -qF "PS4='+ '" scripts/demo.sh
           grep -qF 'shopt -u nocasematch nocaseglob extglob failglob nullglob dotglob' scripts/demo.sh
           grep -qF 'set +o posix' scripts/demo.sh
+          printf '%s\n' "$out" | grep -qF "Stellar CLI version: stellar 30.1.0" || {
+            echo "CLI version line was not printed:" >&2
+            printf '%s\n' "$out" >&2; exit 1
+          }
+          printf '%s\n' "$out" | grep -qF "fake build stdout" || {
+            echo "cleaned build stdout lost its text:" >&2
+            printf '%s\n' "$out" >&2; exit 1
+          }
           printf '%s\n' "$out" | grep -qF "Done. Contract id: CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
           if printf '%s' "$out" | grep -q "$(printf '\033')"; then
             echo "terminal control characters reached the output" >&2
@@ -1228,7 +1377,12 @@ jobs:
               '\342\200\215' '\342\200\216' '\342\200\217' \
               '\342\200\250' '\342\200\251' '\342\200\256' \
               '\342\201\240' '\342\201\246' '\302\255' '\302\205' \
-              '\357\273\277'; do
+              '\357\273\277' \
+              '\363\240\200\201' '\363\240\200\240' \
+              '\363\240\201\277' '\357\277\271' '\357\277\273' \
+              '\342\201\252' '\342\201\257' '\341\240\216' \
+              '\315\217' '\357\270\200' '\357\270\217' \
+              '\363\240\204\200' '\363\240\207\257'; do
             if printf '%s' "$out" | grep -q "$(printf "$seq")"; then
               echo "bidi, C1, or invisible sequence $seq reached the output" >&2
               exit 1
@@ -1247,7 +1401,7 @@ jobs:
             echo "a network call is missing the pinned RPC, passphrase, or network:" >&2
             cat "$log" >&2; exit 1
           }
-          awk '$0 !~ /--config-dir [^ ]*\/\.config\/stellar( |$)/ { bad = 1 } END { exit bad }' "$log" || {
+          awk '$0 != "--version" && $0 !~ /--config-dir [^ ]*\/\.config\/stellar( |$)/ { bad = 1 } END { exit bad }' "$log" || {
             echo "a CLI call is missing the pinned config directory:" >&2
             cat "$log" >&2; exit 1
           }
@@ -1505,5 +1659,83 @@ jobs:
             FAKE_BAD_ADDRESS=token
           expect_fake_refusal "deploy address shape" "deploy did not return a contract id" no \
             FAKE_BAD_ADDRESS=deploy
+          # A CLI that is not 30.1.0 is refused after the version
+          # call and before any other CLI call: the log delta for
+          # the run holds the version call and nothing else.
+          expect_fake_refusal "wrong CLI version" \
+            "Stellar CLI 30.1.0 is required" yes FAKE_CLI_VERSION=30.1.1
+          test "$(cat "$fake_dir/delta")" = "--version" || {
+            echo "wrong CLI version: other CLI calls ran before the refusal:" >&2
+            cat "$fake_dir/delta" >&2; exit 1
+          }
+          # A failing build keeps its status and its cleaned
+          # stdout, and stops the script before deploy. The fake
+          # build exits 3 with hostile sequences on stdout; the
+          # script must exit 3, print the text, and pass none of
+          # the sequences through.
+          rm -f "$log.final"
+          calls_before=$(wc -l < "$log")
+          if out=$(run_fake FAKE_WASM="$fake_dir/tahappay.wasm" FAKE_BUILD_FAIL=1); then
+            echo "failing build: expected refusal, run succeeded" >&2; exit 1
+          else
+            build_status=$?
+          fi
+          test "$build_status" = 3 || {
+            echo "failing build: status $build_status, expected the build status 3" >&2
+            exit 1
+          }
+          printf '%s\n' "$out" | grep -qF "fake build stdout" || {
+            echo "failing build: cleaned build stdout missing:" >&2
+            printf '%s\n' "$out" >&2; exit 1
+          }
+          if printf '%s' "$out" | grep -q "$(printf '\033')"; then
+            echo "failing build: escape character reached the output" >&2
+            exit 1
+          fi
+          for seq in '\363\240\200\201' '\363\240\200\240' \
+              '\363\240\201\277' '\357\277\271' '\357\277\273' \
+              '\342\201\252' '\342\201\257' '\341\240\216' \
+              '\315\217' '\357\270\200' '\357\270\217' \
+              '\363\240\204\200' '\363\240\207\257'; do
+            if printf '%s' "$out" | grep -q "$(printf "$seq")"; then
+              echo "failing build: sequence $seq reached the output" >&2
+              exit 1
+            fi
+          done
+          tail -n "+$((calls_before + 1))" "$log" > "$fake_dir/delta"
+          if grep -q '^contract deploy ' "$fake_dir/delta"; then
+            echo "failing build: deploy ran despite the build failure" >&2
+            exit 1
+          fi
+          echo "failing build: status kept, stdout cleaned, refused before deploy"
+          # The documented invocation shape, exercised against
+          # the fake: an empty environment with PATH and HOME
+          # passed in, plus the two fake variables this harness
+          # needs named alongside them. Shell steering planted
+          # in the calling environment, a BASH_ENV file, an
+          # imported function, SHELLOPTS, and a trace prompt,
+          # must not reach the demo; the run completes on the
+          # whitelist alone.
+          : > "$fake_dir/bash_env"
+          rm -f "$log.final"
+          if ! out=$(env BASH_ENV="$fake_dir/bash_env" \
+              'BASH_FUNC_stellar%%=() { echo planted; }' \
+              SHELLOPTS=xtrace PS4='planted ' \
+              env -i PATH="$fake_dir:$PATH" HOME="$HOME" \
+              FAKE_STELLAR_LOG="$log" \
+              FAKE_WASM="$fake_dir/tahappay.wasm" \
+              bash scripts/demo.sh 2>&1); then
+            echo "documented invocation: expected success, got:" >&2
+            printf '%s\n' "$out" >&2; exit 1
+          fi
+          printf '%s\n' "$out" | grep -qF "Done. Contract id:" || {
+            echo "documented invocation: Done line missing:" >&2
+            printf '%s\n' "$out" >&2; exit 1
+          }
+          if printf '%s\n' "$out" | grep -q 'planted'; then
+            echo "documented invocation: planted steering reached the demo:" >&2
+            printf '%s\n' "$out" >&2; exit 1
+          fi
+          echo "documented invocation: ran clean on PATH and HOME alone"
           cp "$fake_dir/tahappay.wasm" target/wasm32v1-none/release/tahappay.wasm
           rm -rf "$fake_dir"

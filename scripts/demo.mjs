@@ -33,11 +33,14 @@ import { join, sep } from "node:path";
 // bidi marks, overrides, and isolates, and the invisible
 // characters that can reshape or hide text without showing:
 // line and paragraph separators, zero-width characters, the
-// word joiner, the soft hyphen, and the byte order mark,
-// before anything untrusted is printed.
+// word joiner, the soft hyphen, the byte order mark, tag
+// characters, interlinear annotation marks, the deprecated
+// format characters, the Mongolian vowel separator, the
+// combining grapheme joiner, and variation selectors, before
+// anything untrusted is printed.
 function cleanForTerminal(text) {
   return String(text).replace(
-    /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060\u2066-\u2069\ufeff]/g,
+    /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u034f\u061c\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060\u2066-\u206f\ufe00-\ufe0f\ufeff\ufff9-\ufffb\u{E0001}\u{E0020}-\u{E007F}\u{E0100}-\u{E01EF}]/gu,
     "",
   );
 }

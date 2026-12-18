@@ -623,6 +623,52 @@
       if (!checked) {
         throw refused("Refused: that contract did not return a valid TahapPay job.");
       }
+      // The token is identified before its balance is read or
+      // judged. An external reference executable is refused
+      // here, ahead of any balance verdict, so a short or
+      // unreadable balance cannot mask the real reason the
+      // token cannot be trusted, and knowing whether the token
+      // is a custom wasm token lets the underfunded message
+      // below carry that caveat. The ledger check is against
+      // the job simulation, the same reference the balance
+      // reading is checked against.
+      const tokenKey = xdr.LedgerKey.contractData(
+        new xdr.LedgerKeyContractData({
+          contract: Address.fromString(checked.token).toScAddress(),
+          key: xdr.ScVal.scvLedgerKeyContractInstance(),
+          durability: xdr.ContractDataDurability.persistent,
+        }),
+      );
+      const tokenEntries = await server.getLedgerEntries(tokenKey);
+      if (seq !== lookupSeq) return;
+      checkLedger(tokenEntries.latestLedger, sim.latestLedger);
+      const tokenExe = instanceExecutable(tokenEntries, tokenKey);
+      // Three cases, named as they are. Anything else, a missing
+      // instance entry or an executable kind this page does not
+      // know, is refused rather than labelled as a custom token by
+      // default.
+      let tokenKind;
+      if (tokenExe?.type === "contractExecutableStellarAsset") {
+        tokenKind = "a Stellar Asset Contract";
+      } else if (tokenExe?.type === "contractExecutableWasm" &&
+          tokenExe.wasmHash?.value?.length === 32) {
+        tokenKind = "a custom wasm token, which can report any balance it likes";
+      } else if (tokenExe?.type === "contractExecutableExternalRef") {
+        // An external reference executable is a real answer, not
+        // a missing or unreadable one, so retrying will not
+        // change it. It gets its own message instead of the
+        // try-again one below.
+        throw refused(
+          "Refused: that token uses an external reference executable, " +
+          "which this page does not support, so its balance cannot " +
+          "be trusted.",
+        );
+      } else {
+        throw refused(
+          "Refused: the token contract could not be identified, so its " +
+          "balance cannot be trusted. Try again.",
+        );
+      }
       const balanceTx = new TransactionBuilder(new Account(SIM_SOURCE, "0"), {
         fee: BASE_FEE,
         networkPassphrase: Networks.TESTNET,
@@ -688,44 +734,12 @@
           rechecked.milestones.every((m, i) => m.state === checked.milestones[i].state);
         if (!sameStates) throw ledgerMoved();
         throw refused(
-          "Refused: the token balance is below what the open milestones owe.",
-        );
-      }
-      const tokenKey = xdr.LedgerKey.contractData(
-        new xdr.LedgerKeyContractData({
-          contract: Address.fromString(checked.token).toScAddress(),
-          key: xdr.ScVal.scvLedgerKeyContractInstance(),
-          durability: xdr.ContractDataDurability.persistent,
-        }),
-      );
-      const tokenEntries = await server.getLedgerEntries(tokenKey);
-      if (seq !== lookupSeq) return;
-      checkLedger(tokenEntries.latestLedger, sim.latestLedger);
-      const tokenExe = instanceExecutable(tokenEntries, tokenKey);
-      // Three cases, named as they are. Anything else, a missing
-      // instance entry or an executable kind this page does not
-      // know, is refused rather than labelled as a custom token by
-      // default.
-      let tokenKind;
-      if (tokenExe?.type === "contractExecutableStellarAsset") {
-        tokenKind = "a Stellar Asset Contract";
-      } else if (tokenExe?.type === "contractExecutableWasm" &&
-          tokenExe.wasmHash?.value?.length === 32) {
-        tokenKind = "a custom wasm token, which can report any balance it likes";
-      } else if (tokenExe?.type === "contractExecutableExternalRef") {
-        // An external reference executable is a real answer, not
-        // a missing or unreadable one, so retrying will not
-        // change it. It gets its own message instead of the
-        // try-again one below.
-        throw refused(
-          "Refused: that token uses an external reference executable, " +
-          "which this page does not support, so its balance cannot " +
-          "be trusted.",
-        );
-      } else {
-        throw refused(
-          "Refused: the token contract could not be identified, so its " +
-          "balance cannot be trusted. Try again.",
+          "Refused: the token balance is below what the open milestones owe." +
+          (tokenKind.startsWith("a custom wasm token")
+            ? " The token is a custom wasm token, which can report " +
+              "any balance it likes, so this reading may not be the " +
+              "real balance."
+            : ""),
         );
       }
       render(rawJob, contractId, tokenBalance, tokenKind, instanceLedger, ledgerTime);

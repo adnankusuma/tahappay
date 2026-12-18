@@ -5,10 +5,11 @@
 # approve, submit, dispute, resolve. Prints the contract id and every
 # transaction hash so each step can be checked on an explorer.
 #
-# Needs: stellar CLI, and two funded testnet identities named payer
-# and freelancer (see README). Run it the way the README shows,
-# with the shell steering variables unset and a clean PATH of
-# absolute directories; it prints every program it resolved.
+# Needs: Stellar CLI 30.1.0, and two funded testnet identities
+# named payer and freelancer (see README). Run it the way the
+# README shows, from an empty environment with only PATH and
+# HOME passed in; it prints every program it resolved and the
+# CLI version it found.
 #
 # Bash applies SHELLOPTS and BASHOPTS from the environment, and
 # starts tracing with the PS4 prompt and BASH_XTRACEFD file
@@ -16,14 +17,20 @@
 # trace prompt is expanded for the first command too, so code in
 # this script cannot undo that first expansion, and options
 # already applied have already shaped how the opening lines are
-# read. That is why the README invocation unsets SHELLOPTS,
-# BASHOPTS, PS4, BASH_XTRACEFD, ENV, and POSIXLY_CORRECT in the
-# calling shell. The lines below are the second layer, for a run
-# that skipped that: tracing off, the trace prompt and file
-# descriptor reset, posix mode and the pattern and glob options
-# that change what the script text means turned off, aliases and
-# traps cleared, and the field separator put back to the
-# default, before anything else executes.
+# read. BASH_ENV names a file bash sources before the first
+# line, functions imported as BASH_FUNC_ entries are defined
+# before it too, and the dynamic loader families LD_ and DYLD_
+# act on the shell itself before it starts; none of those
+# families can be unset by wildcard from the calling shell, so
+# the README invocation starts from an empty environment
+# instead of an unset list. The lines below are the second
+# layer, for a run that skipped that: tracing off, the trace
+# prompt and file descriptor reset, posix mode and the pattern
+# and glob options that change what the script text means
+# turned off, aliases and traps cleared, and the field
+# separator put back to the default, before anything else
+# executes, and refusals for the steering variables that can
+# still be named here.
 set +x
 unset BASH_XTRACEFD ENV POSIXLY_CORRECT
 PS4='+ '
@@ -177,8 +184,11 @@ fi
 # C1 controls, the bidi marks, overrides, and isolates, and the
 # invisible characters that reshape or hide text without
 # showing: line and paragraph separators, zero-width
-# characters, the word joiner, the soft hyphen, and the byte
-# order mark. Those arrive as multi-byte UTF-8 sequences a
+# characters, the word joiner, the soft hyphen, the byte
+# order mark, tag characters, interlinear annotation marks,
+# the deprecated format characters, the Mongolian vowel
+# separator, the combining grapheme joiner, and variation
+# selectors. Those arrive as multi-byte UTF-8 sequences a
 # byte-wise tr cannot name, so the filtering goes through
 # Python 3, which this script already needs. Bytes that are
 # not valid UTF-8 pass through unchanged. Values the script
@@ -193,10 +203,15 @@ kept = [
     or not (
         ord(c) < 0x20
         or 0x7F <= ord(c) <= 0x9F
-        or ord(c) in (0x00AD, 0x061C, 0x2060, 0xFEFF)
+        or ord(c) in (0x00AD, 0x034F, 0x061C, 0x180E, 0x2060, 0xFEFF)
         or 0x200B <= ord(c) <= 0x200F
         or 0x2028 <= ord(c) <= 0x202E
-        or 0x2066 <= ord(c) <= 0x2069
+        or 0x2066 <= ord(c) <= 0x206F
+        or 0xFE00 <= ord(c) <= 0xFE0F
+        or 0xFFF9 <= ord(c) <= 0xFFFB
+        or ord(c) == 0xE0001
+        or 0xE0020 <= ord(c) <= 0xE007F
+        or 0xE0100 <= ord(c) <= 0xE01EF
     )
 ]
 sys.stdout.buffer.write("".join(kept).encode("utf-8", "surrogateescape"))
@@ -422,6 +437,24 @@ if ! printf '[toolchain]\nchannel = "1.100.1"\ntargets = ["wasm32v1-none"]\n' \
   exit 1
 fi
 
+# The recorded run used Stellar CLI 30.1.0, and the flags and
+# output shapes below are the ones that version produces. Any
+# other version is refused before it is asked to do anything,
+# rather than trusted to mean the same thing by the same flags.
+# The version line is printed, cleaned like every other CLI
+# answer, so the run records what actually ran.
+if ! CLI_VERSION=$(run_stellar 30 --version); then
+  echo "could not read the Stellar CLI version; refusing" >&2
+  exit 1
+fi
+CLI_VERSION_LINE=${CLI_VERSION%%$'\n'*}
+print_clean "Stellar CLI version: $CLI_VERSION_LINE"; echo
+if ! [[ "$CLI_VERSION_LINE" =~ ^stellar\ 30\.1\.0(\ \(.+\))?$ ]]; then
+  echo "Stellar CLI 30.1.0 is required; refusing to run with the version above" >&2
+  exit 1
+fi
+unset CLI_VERSION CLI_VERSION_LINE
+
 PAYER=$(stellar_cli keys address --config-dir "$CONFIG_DIR" "$PAYER_IDENTITY")
 FREELANCER=$(stellar_cli keys address --config-dir "$CONFIG_DIR" "$FREELANCER_IDENTITY")
 # The native XLM token contract on this network.
@@ -453,7 +486,26 @@ echo "Freelancer: $FREELANCER"
 echo "Token:      $TOKEN"
 
 echo "Building..."
-run_stellar 600 contract build --locked --config-dir "$CONFIG_DIR"
+# Build stdout is captured and printed through the same cleaner
+# as build stderr, which run_stellar already cleans. Left
+# attached to the terminal it would carry whatever control,
+# bidi, or invisible sequences the build or a build script
+# printed straight to the reader. The build status is kept and
+# returned as this script's status on failure.
+if BUILD_OUT=$(run_stellar 600 contract build --locked --config-dir "$CONFIG_DIR"); then
+  BUILD_STATUS=0
+else
+  BUILD_STATUS=$?
+fi
+if [ -n "$BUILD_OUT" ]; then
+  print_clean "$BUILD_OUT"
+  echo
+fi
+unset BUILD_OUT
+if [ "$BUILD_STATUS" -ne 0 ]; then
+  exit "$BUILD_STATUS"
+fi
+unset BUILD_STATUS
 
 WASM=target/wasm32v1-none/release/tahappay.wasm
 BUILT_HASH=$(sha256 "$WASM")
