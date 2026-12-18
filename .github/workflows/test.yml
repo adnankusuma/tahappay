@@ -407,7 +407,10 @@ jobs:
   # it, stay as defence in depth.
   #
   # This job runs only the snapshot exercise. It needs no
-  # installed SDK and no wasm, so neither is fetched here.
+  # installed SDK, so none is fetched. The extracted build
+  # step ends by hashing the built wasm, so the artifact is
+  # downloaded and checked against the published hash here
+  # before the exercise runs it.
   guards-snapshot:
     needs: verify
     permissions:
@@ -432,6 +435,22 @@ jobs:
             echo "rust-toolchain.toml carries a path key" >&2
             exit 1
           fi
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: tahappay-wasm
+          path: target/wasm32v1-none/release
+      # The artifact is the one thing carried over from the job
+      # that ran build code, so it is checked against the
+      # published hash here, in this job, before any exercise
+      # copies or runs against it.
+      - name: Artifact wasm matches the published hash
+        run: |
+          artifact=$(sha256sum target/wasm32v1-none/release/tahappay.wasm | cut -d' ' -f1)
+          pinned=$(sed -n 's/^Contract wasm hash: `\([0-9a-f]\{64\}\)`.*/\1/p' README.md)
+          echo "artifact: $artifact"
+          echo "pinned:   $pinned"
+          test -n "$pinned"
+          test "$artifact" = "$pinned"
       # The verify build step snapshots the five runner file
       # command files, runs the build with their variables
       # removed, and restores the files before the runner reads
