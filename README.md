@@ -169,7 +169,12 @@ are refused too: the demo's own Horizon and friendbot
 requests and its RPC client follow none, so the servers it
 names are the servers that answer. Response bodies are bounded
 the same way: RPC and Horizon answers over a megabyte are
-refused while they are still arriving, and friendbot answers
+refused while they are still arriving. The demo never asks the
+RPC for the latest ledger, because that answer carries the
+whole ledger metadata and an honest one can pass a megabyte on
+a busy ledger; the sequence and close time it needs come from
+the Horizon ledgers record it already fetches, checked against
+the simulation answer. Friendbot answers
 and Horizon answers the demo is about to refuse or retry are
 cancelled unread, so a server streaming without end cannot
 hold the demo open. Proxy variables are allowed
@@ -295,14 +300,14 @@ truncating the answer.
 
 A run from 18 December 2026, if you would rather inspect than deploy:
 
-- Contract: `CCYXWPMLE44JZF3P5JVSNWASTBBCWQZXDNYJ5BGNR67T26BFPI5WZB7P`
-- Deploy: `ba773238dc02e7d30148fd9f5acf714e3eee6796b006c69927e409500b5d5bf4`
-- Fund: `b757b0196e214049c6be4f3e2bbb1084c2d154506ff36c1557708a390b04092e`
-- Submit milestone 1: `d9969142f4ddfa19107f88b497b08a128a3ad1593bf9ea18255751eb08f7d112`
-- Approve milestone 1: `f7f956fbe0d4ee0b12c08fabd95f1407c63b4acf9d6979122b7b1913a1c66feb`
-- Submit milestone 2: `bb6714b45012a9b2a4aeb912e1924cade13480d652c5c8b8d1242ff0cc8b0362`
-- Dispute milestone 2: `4e8772b71a66bd29dfa6f44a788921c5d89c696c84bc834a4343863194e6c12c`
-- Resolve 60/40: `0089422cffc18a067711a4e71ad753b29948aa0f72f5c40564fe6091aa3e4e4e`
+- Contract: `CCB5NOYWQGUIHS2UAXMGD7VJ3JTHQCFGTBG5T2AONM5TP4F24CIGOOUY`
+- Deploy: `27847194fcb67a3ae04742c8d9280a36f2d5f628507f9e1dfdc3c06bfee854dc`
+- Fund: `55532c822650959bda9d6627014a113c078ff76a86d1adf2f3ad0544268e9c5d`
+- Submit milestone 1: `9a85bc8d58104e5aa4fe5c4d83508ff90e6f633cd3e211ce621fc7dcb5cb48b1`
+- Approve milestone 1: `adc61b8c2ef519b5bf6896ea0b3f8806b1dc8239fb5e27795e388f12c3bed44d`
+- Submit milestone 2: `42cdcd6eb2d91495f64c06e5017d9148d9a226c0623a50e3702a05f71c514408`
+- Dispute milestone 2: `c0aa71e90160f4cdd4cf48f8690bed39006a5034e3dc519726acdcde373d6fa1`
+- Resolve 60/40: `de344dcc8d0e58d2d0d76af8c4837514d186315ca08dfd9e3e8c30dae3df30b9`
 
 Contract wasm hash: `0c4eaa56dea78a701a7874f9ef7a73e2700d91416bf298a201006f278b3f9c08`. The web page refuses to
 render a job whose contract code does not match this hash.

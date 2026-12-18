@@ -57,6 +57,18 @@ function cleanForTerminal(text) {
 // here, so no error path prints raw text the other side picked.
 for (const event of ["uncaughtException", "unhandledRejection"]) {
   process.on(event, (err) => {
+    // A response over the size cap below surfaces from the SDK
+    // HTTP stack as a raw library message. Name what happened in
+    // plain words instead: the answer was larger than this demo
+    // will read, so the run stops rather than buffering it.
+    const message = String(err?.message ?? err ?? "");
+    if (message.includes("maxContentLength")) {
+      console.error(
+        "refusing to continue: an RPC answer was larger than the " +
+          "1000000 byte limit this demo will read",
+      );
+      process.exit(1);
+    }
     // The SDK throws some RPC failures as plain objects carrying
     // a message rather than an Error, so fall through the shapes
     // before giving up on readable text.
@@ -255,10 +267,19 @@ const server = new rpc.Server(RPC_URL, {
 // to follow none. SDK 17.5.0 honours maxRedirects through the
 // client defaults. The response size is capped through the same
 // defaults: every answer this demo reads is a ledger entry, a
-// simulation, or one small transaction record, all far below a
-// megabyte, so a server streaming more than that is not answering
-// the question that was asked and the client stops reading
-// instead of buffering whatever arrives.
+// simulation, or one small transaction record, and those measured
+// far below a megabyte on the official testnet RPC, so a server
+// streaming more than that is not answering the question that was
+// asked and the client stops reading instead of buffering
+// whatever arrives. The one RPC read that does not fit that
+// bound is the latest ledger read, whose answer carries the
+// whole ledger metadata: measured on the official testnet RPC
+// at 133024 to 1026944 bytes across 68 calls, with 2 of the 68
+// over this cap through no fault of the server. This demo never
+// makes that call. The ledger sequence and close time it needs
+// come from the Horizon ledgers record it already fetches on
+// every send, whose header is 584 bytes of base64, cross-checked
+// against the simulation answer below.
 server.httpClient.defaults.maxRedirects = 0;
 server.httpClient.defaults.maxContentLength = 1_000_000;
 
@@ -505,14 +526,38 @@ function checkPrepared(tx, prepared) {
 
 async function send(tx, signers) {
   const expected = expectedCall(tx);
-  const prepared = await server.prepareTransaction(tx);
+  // Simulate and assemble here instead of through the SDK prepare
+  // helper, which does exactly those two steps and throws the
+  // simulation answer away. The answer carries the latest ledger
+  // the RPC simulated against, and that sequence is the RPC side
+  // of the ledger check below.
+  if (
+    typeof rpc.assembleTransaction !== "function" ||
+    typeof rpc.Api?.isSimulationError !== "function"
+  ) {
+    throw new Error("refusing to run: the installed SDK cannot simulate and assemble");
+  }
+  const simulation = await server.simulateTransaction(tx);
+  if (rpc.Api.isSimulationError(simulation)) {
+    throw new Error(String(simulation.error));
+  }
+  const prepared = rpc.assembleTransaction(tx, simulation).build();
   checkPrepared(tx, prepared);
   // Sign any authorization entries that belong to our extra signers.
   // The source account's own invocation needs no separate entry.
-  const latest = await server.getLatestLedger();
-  // The header above is only as honest as the RPC. Horizon is a
-  // second service; its latest ledger must roughly agree, or the
-  // auth expiry counted from this sequence is not trusted.
+  // The auth expiry is counted from the latest ledger sequence,
+  // and that sequence is signed into the entry, so it is checked
+  // before anything is signed. Horizon is a second service from
+  // the RPC: its latest ledger record carries the sequence, the
+  // close time, and the ledger header itself. The header must
+  // hash to the record hash, name the same sequence, and carry
+  // the same close time the record claims, that close time must
+  // be fresh, and the sequence must roughly agree with the
+  // latest ledger in the simulation answer. An inflated sequence
+  // would otherwise produce a long-lived authorization that
+  // could be transplanted into a later transaction with the
+  // same call.
+  let latestSequence;
   {
     const res = await fetch("https://horizon-testnet.stellar.org/ledgers?order=desc&limit=1", {
       signal: AbortSignal.timeout(15000),
@@ -523,33 +568,43 @@ async function send(tx, signers) {
       throw new Error("Horizon latest ledger check failed");
     }
     const horizonLatest =
-      (await readJsonCapped(res, "Horizon latest ledger"))._embedded.records[0];
+      (await readJsonCapped(res, "Horizon latest ledger"))._embedded?.records?.[0];
     // Both sequences must be safe integers before they are compared.
     // A missing or non-numeric sequence would make the difference
     // NaN, and NaN compares false against everything, so the check
     // would pass on exactly the garbage it exists to catch.
     if (
       !Number.isSafeInteger(horizonLatest?.sequence) ||
-      !Number.isSafeInteger(latest.sequence) ||
-      Math.abs(horizonLatest.sequence - latest.sequence) > 5
+      !Number.isSafeInteger(simulation.latestLedger) ||
+      Math.abs(horizonLatest.sequence - simulation.latestLedger) > 5
     ) {
       throw new Error("refusing to sign: RPC and Horizon disagree on the latest ledger");
     }
-  }
-  // The auth expiry is signed, so the ledger it is counted from gets
-  // checked too: sequence must match the header the RPC sent, and
-  // the header close time must be fresh. An inflated sequence would
-  // otherwise produce a long-lived authorization the RPC could
-  // transplant into a later transaction with the same call.
-  const header = latest.headerXdr;
-  const headerSeq =
-    header && typeof header.ledgerSeq === "function"
-      ? header.ledgerSeq()
-      : header?.ledgerSeq;
-  if (header && headerSeq !== latest.sequence) {
-    throw new Error("refusing to sign: latest ledger sequence mismatch");
-  }
-  if (header) {
+    latestSequence = horizonLatest.sequence;
+    if (
+      typeof horizonLatest.header_xdr !== "string" ||
+      typeof horizonLatest.hash !== "string" ||
+      typeof horizonLatest.closed_at !== "string"
+    ) {
+      throw new Error("refusing to sign: Horizon latest ledger record is incomplete");
+    }
+    const headerBytes = Buffer.from(horizonLatest.header_xdr, "base64");
+    if (Buffer.from(hash(headerBytes)).toString("hex") !== horizonLatest.hash) {
+      throw new Error("refusing to sign: latest ledger header does not hash to the record hash");
+    }
+    let header;
+    try {
+      header = xdr.LedgerHeader.fromXdr(horizonLatest.header_xdr, "base64");
+    } catch {
+      throw new Error("refusing to sign: latest ledger header unreadable");
+    }
+    const headerSeq =
+      typeof header.ledgerSeq === "function"
+        ? header.ledgerSeq()
+        : header.ledgerSeq;
+    if (headerSeq !== latestSequence) {
+      throw new Error("refusing to sign: latest ledger sequence mismatch");
+    }
     const scpValue =
       typeof header.scpValue === "function" ? header.scpValue() : header.scpValue;
     const rawCloseTime = scpValue?.closeTime;
@@ -558,6 +613,9 @@ async function send(tx, signers) {
     );
     if (!Number.isFinite(closeTime)) {
       throw new Error("refusing to sign: latest ledger close time unreadable");
+    }
+    if (Date.parse(horizonLatest.closed_at) !== closeTime * 1000) {
+      throw new Error("refusing to sign: latest ledger close time mismatch");
     }
     const nowSeconds = Math.floor(Date.now() / 1000);
     if (closeTime < nowSeconds - 300 || closeTime > nowSeconds + 60) {
@@ -598,7 +656,7 @@ async function send(tx, signers) {
       op.auth[i] = await authorizeEntry(
         entry,
         signer,
-        latest.sequence + 100,
+        latestSequence + 100,
         PASSPHRASE,
       );
     }

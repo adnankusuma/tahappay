@@ -61,35 +61,66 @@ jobs:
       # script that knew the counted file could append fake
       # list lines to it. A pipe has no path to write to, and
       # build script output is captured by cargo rather than
-      # forwarded to the list on standard output. The contract
-      # package also carries no build script of its own: a
-      # build.rs file or a build key naming one is refused
-      # before anything compiles, so no build code from the
-      # package runs ahead of the judgement at all. An ignored
-      # test would still be listed while not running, so the
-      # word ignore is refused anywhere in the contract
-      # source. Every written shape of the attribute carries
-      # that word, the plain form, the spaced and multiline
-      # forms, the form with a reason value, comments between
-      # the tokens, and the cfg_attr form, so refusing the
-      # word covers shapes a pattern for one spelling misses.
-      # A comment or string that merely mentions the word is
-      # refused too, which fails closed. What this cannot see
-      # is an ignored test produced by a macro from outside
-      # the source, since no ignore token is written here. The
+      # forwarded to the list on standard output. No package in
+      # the repo carries build code of its own either: a build.rs
+      # file anywhere in the tree, or a package build key in any
+      # Cargo.toml in the tree, is refused before anything
+      # compiles, so no build code runs ahead of the judgement
+      # at all and none can write fake list lines to the pipe
+      # the count is read from. The manifests are parsed as
+      # TOML, not pattern matched, so the key is refused however
+      # it is spelled: plain, quoted, escaped, dotted, or in an
+      # inline table. A manifest that does not parse fails
+      # closed. An ignored test would still be listed while not
+      # running, and the list counts every test target cargo
+      # builds, integration tests and workspace members
+      # included, so the word ignore is refused in any Rust
+      # source anywhere in the repo outside node_modules,
+      # target, and .git, the same reach the count has. Every
+      # written shape of the attribute carries that word, the
+      # plain form, the spaced and multiline forms, the form
+      # with a reason value, comments between the tokens, and
+      # the cfg_attr form, so refusing the word covers shapes a
+      # pattern for one spelling misses. A comment or string
+      # that merely mentions the word is refused too, which
+      # fails closed. What this cannot see is an ignored test
+      # produced by a macro from outside the Rust sources in
+      # this repo, since no ignore token is written here. The
       # run itself must then pass.
       - name: Contract tests, at least 39 listed and passing
         run: |
-          if grep -Rwq ignore contracts/tahappay/src; then
-            echo "the contract source carries the word ignore" >&2
-            exit 1
-          fi
-          test ! -e contracts/tahappay/build.rs
-          test ! -L contracts/tahappay/build.rs
-          if grep -Eq '^[[:space:]]*(package[[:space:]]*\.[[:space:]]*)?["'\'']?build["'\'']?[[:space:]]*(\.|=)' contracts/tahappay/Cargo.toml; then
-            echo "the contract package carries a build key" >&2
-            exit 1
-          fi
+          python3 - <<'PY'
+          import os, re, sys, tomllib
+          skip = {".git", "node_modules", "target"}
+          for root, dirs, files in os.walk("."):
+              dirs[:] = [d for d in dirs if d not in skip]
+              for d in dirs:
+                  if os.path.islink(os.path.join(root, d)):
+                      print("refusing symlinked directory", os.path.join(root, d), file=sys.stderr)
+                      sys.exit(1)
+              for name in files:
+                  path = os.path.join(root, name)
+                  if name == "build.rs":
+                      print("refusing build script", path, file=sys.stderr)
+                      sys.exit(1)
+                  if name == "Cargo.toml":
+                      try:
+                          with open(path, "rb") as f:
+                              manifest = tomllib.load(f)
+                      except Exception as err:
+                          print("refusing unparseable manifest", path, err, file=sys.stderr)
+                          sys.exit(1)
+                      package = manifest.get("package")
+                      if isinstance(package, dict) and "build" in package:
+                          print("refusing package build key in", path, file=sys.stderr)
+                          sys.exit(1)
+                  if name.endswith(".rs"):
+                      with open(path, "rb") as f:
+                          text = f.read().decode("utf-8", "replace")
+                      if re.search(r"\bignore\b", text):
+                          print("refusing the word ignore in", path, file=sys.stderr)
+                          sys.exit(1)
+          PY
           listed=$(cargo test --locked -- --list | grep -c ': test$')
           echo "tests listed: $listed"
           test "$listed" -ge 39
@@ -122,8 +153,11 @@ jobs:
       - name: Checkout carries no build redirect files
         run: |
           test ! -e .cargo/config
+          test ! -L .cargo/config
           test ! -e .cargo/config.toml
+          test ! -L .cargo/config.toml
           test ! -e .env
+          test ! -L .env
           test ! -e rust-toolchain
           test ! -L rust-toolchain
           if grep -Eq '^[[:space:]]*path[[:space:]]*=' rust-toolchain.toml; then
@@ -218,7 +252,7 @@ jobs:
           readme=$(sed -n 's/^- Contract: `\([A-Z2-7]\{56\}\)`.*/\1/p' README.md)
           submission=$(sed -n 's/^\([A-Z2-7]\{56\}\)$/\1/p' SUBMISSION.md)
           web=$(sed -n 's/.*value="\([A-Z2-7]\{56\}\)".*/\1/p' web/index.html)
-          pinned=CCYXWPMLE44JZF3P5JVSNWASTBBCWQZXDNYJ5BGNR67T26BFPI5WZB7P
+          pinned=CCB5NOYWQGUIHS2UAXMGD7VJ3JTHQCFGTBG5T2AONM5TP4F24CIGOOUY
           echo "README:        $readme"
           echo "SUBMISSION.md: $submission"
           echo "web prefill:   $web"
@@ -465,8 +499,11 @@ jobs:
       - name: Checkout carries no build redirect files
         run: |
           test ! -e .cargo/config
+          test ! -L .cargo/config
           test ! -e .cargo/config.toml
+          test ! -L .cargo/config.toml
           test ! -e .env
+          test ! -L .env
           test ! -e rust-toolchain
           test ! -L rust-toolchain
           if grep -Eq '^[[:space:]]*path[[:space:]]*=' rust-toolchain.toml; then
@@ -707,8 +744,11 @@ jobs:
       - name: Checkout carries no build redirect files
         run: |
           test ! -e .cargo/config
+          test ! -L .cargo/config
           test ! -e .cargo/config.toml
+          test ! -L .cargo/config.toml
           test ! -e .env
+          test ! -L .env
           test ! -e rust-toolchain
           test ! -L rust-toolchain
           if grep -Eq '^[[:space:]]*path[[:space:]]*=' rust-toolchain.toml; then
@@ -1011,8 +1051,11 @@ jobs:
       - name: Checkout carries no build redirect files
         run: |
           test ! -e .cargo/config
+          test ! -L .cargo/config
           test ! -e .cargo/config.toml
+          test ! -L .cargo/config.toml
           test ! -e .env
+          test ! -L .env
           test ! -e rust-toolchain
           test ! -L rust-toolchain
           if grep -Eq '^[[:space:]]*path[[:space:]]*=' rust-toolchain.toml; then
@@ -1063,17 +1106,24 @@ jobs:
       # transfer shape, which must pass), a duplicate auth
       # entry, archived footprint indexes over the ceiling (and
       # a small count, which must pass), a fee over the cap,
-      # resources over the ceiling, a header whose sequence
-      # disagrees with the reply, a send status that is not
-      # pending, a Horizon record marked unsuccessful, a
-      # latest ledger Horizon disagrees
-      # with or whose header is stale, a send hash or envelope
+      # resources over the ceiling, a Horizon header whose
+      # sequence disagrees with its record, a send status that
+      # is not pending, a Horizon record marked unsuccessful, a
+      # latest ledger Horizon and the simulation disagree on or
+      # whose header is stale, a send hash or envelope
       # that is not the one signed, a deployed contract id that
       # is not the derived one with meta and result agreeing on
       # the wrong id, answer with bodies over the size cap or
       # a friendbot body that never ends, carry hostile text
       # in the final job the demo prints, and mutate each
-      # final field the demo checks. Two mutation spot-checks delete a guard from a
+      # final field the demo checks. The stub also records and
+      # refuses any latest ledger RPC call, and one mode would
+      # answer that call with ledger metadata over the size
+      # cap: the demo must never make the call, because honest
+      # answers to it carry whole ledger metadata that can pass
+      # the cap on a busy ledger, and the run must succeed with
+      # no such call recorded. Two mutation spot-checks delete
+      # a guard from a
       # copy of the demo and show the hostile mode then passes
       # or the good run then fails, so the modes are known to
       # exercise the guards they name. The demo copy points
@@ -1165,22 +1215,6 @@ jobs:
               skipList: [Buffer.alloc(32), Buffer.alloc(32), Buffer.alloc(32), Buffer.alloc(32)],
               ext: xdr.LedgerHeaderExt.v0(),
             });
-          }
-          function metadataXdr() {
-            const hist = new xdr.LedgerHeaderHistoryEntry({
-              header: ledgerHeader(), hash: Buffer.alloc(32),
-              ext: xdr.LedgerHeaderHistoryEntryExt.v0(),
-            });
-            const txSet = xdr.GeneralizedTransactionSet.v1TxSet(
-              new xdr.TransactionSetV1({ previousLedgerHash: Buffer.alloc(32), phases: [] }),
-            );
-            return xdr.LedgerCloseMeta.v1(new xdr.LedgerCloseMetaV1({
-              ext: xdr.LedgerCloseMetaExt.v0(),
-              ledgerHeader: hist, txSet,
-              txProcessing: [], upgradesProcessing: [], scpInfo: [],
-              totalByteSizeOfLiveSorobanState: xdr.Uint64.fromString("0"),
-              evictedKeys: [], unused: [],
-            })).toXdr("base64");
           }
           function sorobanData(instructions = 0, resourceFee = "100000",
               archivedCount = 0) {
@@ -1456,7 +1490,16 @@ jobs:
                   return;
                 }
                 const sequence = m === "ledger-disagreement" ? 200 : 100;
-                res.end(JSON.stringify({ _embedded: { records: [{ sequence }] } }));
+                const closeTime = m === "stale-header" ? now() - 1000 : now();
+                const headerSeq = m === "header-sequence-mismatch" ? 101 : sequence;
+                const header = ledgerHeader(closeTime, headerSeq);
+                const headerBytes = Buffer.from(header.toXdr());
+                res.end(JSON.stringify({ _embedded: { records: [{
+                  sequence,
+                  closed_at: new Date(closeTime * 1000).toISOString().replace(".000Z", "Z"),
+                  hash: createHash("sha256").update(headerBytes).digest("hex"),
+                  header_xdr: headerBytes.toString("base64"),
+                }] } }));
                 return;
               }
               if (req.url.startsWith("/transactions/")) {
@@ -1557,13 +1600,27 @@ jobs:
                 return;
               }
               if (call.method === "getLatestLedger") {
-                const closeTime = m === "stale-header" ? now() - 1000 : now();
-                const headerSeq = m === "header-sequence-mismatch" ? 101 : 100;
-                reply({
-                  sequence: 100, protocolVersion: 23,
-                  headerXdr: ledgerHeader(closeTime, headerSeq).toXdr("base64"),
-                  metadataXdr: metadataXdr(), closeTime,
-                });
+                // The demo must never make this call. Record it
+                // so the exercise can see it, and refuse it, so
+                // a regression fails the run instead of passing
+                // on a small fabricated answer. The large meta
+                // mode answers with honest-shaped metadata over
+                // the size cap, the shape a busy testnet ledger
+                // really returns.
+                writeFileSync(hitFile, "latest-ledger-called");
+                if (m === "large-ledger-meta") {
+                  reply({
+                    sequence: 100, protocolVersion: 23,
+                    headerXdr: ledgerHeader().toXdr("base64"),
+                    metadataXdr: "x".repeat(1_100_000), closeTime: now(),
+                  });
+                  return;
+                }
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end(JSON.stringify({
+                  jsonrpc: "2.0", id: call.id,
+                  error: { code: -32601, message: "latest ledger call refused by stub" },
+                }));
                 return;
               }
               if (call.method === "simulateTransaction") {
@@ -1759,7 +1816,7 @@ jobs:
           # cancels what it does not read and the whole run
           # succeeds against the stub.
           expect_stub_failure "oversized RPC body" rpc-oversized \
-            "maxContentLength"
+            "larger than the 1000000 byte limit this demo will read"
           expect_stub_failure "oversized Horizon ledger body" \
             horizon-oversized "larger than this demo will read"
           expect_stub_failure "oversized Horizon transaction body" \
@@ -1832,9 +1889,14 @@ jobs:
           # changes one thing the demo checks, so deleting that
           # check lets the run succeed and fails here.
           echo good > "$stub_dir/mode"
+          rm -f "$stub_dir/hit"
           if ! out=$(run_stub); then
             echo "full demo against stub: expected success, got:" >&2
             printf '%s\n' "$out" >&2; exit 1
+          fi
+          if [ -e "$stub_dir/hit" ]; then
+            echo "full demo against stub: latest ledger call was made" >&2
+            exit 1
           fi
           printf '%s\n' "$out" | grep -qF \
             "Milestone 1 Released, milestone 2 Resolved, contract balance zero." || {
@@ -1842,6 +1904,26 @@ jobs:
             printf '%s\n' "$out" >&2; exit 1
           }
           echo "full demo against stub: succeeded"
+          # Honest ledger metadata over the size cap cannot kill
+          # the run, because the call that carries it is never
+          # made. The stub would answer it over the cap and
+          # record the call; success with no record is the proof.
+          echo large-ledger-meta > "$stub_dir/mode"
+          rm -f "$stub_dir/hit"
+          if ! out=$(run_stub); then
+            echo "large ledger metadata: expected success, got:" >&2
+            printf '%s\n' "$out" >&2; exit 1
+          fi
+          if [ -e "$stub_dir/hit" ]; then
+            echo "large ledger metadata: latest ledger call was made" >&2
+            exit 1
+          fi
+          printf '%s\n' "$out" | grep -qF \
+            "Milestone 1 Released, milestone 2 Resolved, contract balance zero." || {
+            echo "large ledger metadata: settled line missing:" >&2
+            printf '%s\n' "$out" >&2; exit 1
+          }
+          echo "large ledger metadata: succeeded, latest ledger never called"
           expect_stub_failure "Horizon meta mismatch" horizon-meta-mismatch \
             "Horizon and RPC disagree"
           expect_stub_failure "Horizon result mismatch" horizon-result-mismatch \
@@ -2109,8 +2191,11 @@ jobs:
       - name: Checkout carries no build redirect files
         run: |
           test ! -e .cargo/config
+          test ! -L .cargo/config
           test ! -e .cargo/config.toml
+          test ! -L .cargo/config.toml
           test ! -e .env
+          test ! -L .env
           test ! -e rust-toolchain
           test ! -L rust-toolchain
           if grep -Eq '^[[:space:]]*path[[:space:]]*=' rust-toolchain.toml; then
