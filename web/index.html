@@ -65,10 +65,12 @@
   }
   .lookup button:disabled { opacity: 0.55; cursor: wait; }
   #result { margin-top: 16px; }
+  #result p { overflow-wrap: anywhere; }
   #result:empty { margin-top: 0; }
   .error { color: var(--warn); font-weight: bold; }
   table { width: 100%; border-collapse: collapse; background: #fffdf7; }
   th, td {
+    overflow-wrap: anywhere;
     text-align: left;
     padding: 8px 10px;
     border-bottom: 1px solid var(--line);
@@ -105,7 +107,7 @@
   <div class="lookup">
     <label for="contract-id">Contract id (testnet)</label>
     <div class="row">
-      <input id="contract-id" placeholder="C..." value="CAKECUZ3EP5OHLDU5MIUYCG6COWWGYCZCGDKUPDJI67GNXTSS2HTN42V" autocomplete="off" spellcheck="false">
+      <input id="contract-id" placeholder="C..." value="CBKNZAFT67BOVL25HZMDA6CUJECNBGWEE5VDTUOQ7XYOAA3YHRA6PJQO" autocomplete="off" spellcheck="false">
       <button id="lookup-button" type="button" disabled>Read job</button>
     </div>
     <div id="result" aria-live="polite"></div>

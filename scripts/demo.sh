@@ -8,7 +8,10 @@
 # Needs: stellar CLI, and two funded testnet identities named payer
 # and freelancer (see README).
 set -euo pipefail
-cd "$(dirname "$0")/.."
+# A planted CDPATH could send this cd into a different tree that
+# happens to hold a scripts directory, so it does not get a say.
+unset CDPATH
+cd -- "$(dirname "$0")/.."
 
 # Testnet only, hardcoded. This script spends from local identities,
 # so it must never be pointed at mainnet by an environment variable.
@@ -28,11 +31,16 @@ done
 # The CLI reads identity and network config from XDG_CONFIG_HOME
 # when it is set, so a planted value could point the demo at a
 # different set of identities than the ones in the home directory.
-unset XDG_CONFIG_HOME
-# Build-time wrappers from the environment would run arbitrary code
-# during the contract build, so they do not get to ride along either.
+unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME
+# Build-time wrappers and toolchain pointers from the environment
+# would run arbitrary code during the contract build or swap the
+# compiler under it, so they do not get to ride along either. The
+# same goes for a planted CA bundle for the CLI network calls and
+# for log settings that could bury the script output.
 unset RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER
 unset CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER
+unset RUSTC CARGO CARGO_HOME RUSTUP_HOME RUSTUP_TOOLCHAIN RUSTFLAGS
+unset RUST_LOG SSL_CERT_FILE
 # The CLI loads .env files from parent directories of the working
 # directory, not just the repo root. A .env in any ancestor could
 # set STELLAR_SEND, STELLAR_SIGN_WITH_KEY, STELLAR_AUTH_MODE or
@@ -73,6 +81,16 @@ if [ -z "$PASSWD_HOME" ] || [ "${PASSWD_HOME#/}" = "$PASSWD_HOME" ]; then
   echo "could not read the home directory from the passwd entry; refusing" >&2
   exit 1
 fi
+# The config directory below is pinned to the passwd entry, but
+# cargo, rustup, and the CLI cache still follow HOME. A planted
+# HOME could therefore steer the build and the cache even with
+# the identities pinned, so a disagreement is a refusal, not a
+# warning. Generate the identities from a normal shell, where
+# HOME is the account home, and they land where this script reads.
+if [ "${HOME:-}" != "$PASSWD_HOME" ]; then
+  printf 'HOME (%q) differs from the passwd-entry home (%q); refusing\n' "${HOME:-}" "$PASSWD_HOME" >&2
+  exit 1
+fi
 CONFIG_DIR="$PASSWD_HOME/.config/stellar"
 NETWORK="testnet"
 RPC_URL="https://soroban-testnet.stellar.org"
@@ -96,10 +114,50 @@ sha256() {
   fi
 }
 
-PAYER=$(stellar keys address --config-dir "$CONFIG_DIR" "$PAYER_IDENTITY")
-FREELANCER=$(stellar keys address --config-dir "$CONFIG_DIR" "$FREELANCER_IDENTITY")
+# CLI network calls get a time limit where the timeout command is
+# available, so a hung connection cannot hang the demo forever.
+# Where it is not available the demo still runs, and says so.
+if command -v timeout >/dev/null 2>&1; then
+  TIMEOUT_CMD="timeout 120"
+elif command -v gtimeout >/dev/null 2>&1; then
+  TIMEOUT_CMD="gtimeout 120"
+else
+  echo "no timeout command found; CLI network calls run without a time limit" >&2
+  TIMEOUT_CMD=""
+fi
+
+# CLI output is not echoed raw. Anything the CLI or the RPC behind
+# it prints could carry terminal control sequences, so control
+# characters other than tab and newline are stripped before
+# printing. Values the script acts on are shape-checked separately.
+print_clean() {
+  printf '%s' "$1" | tr -d '\000-\010\013\014\016-\037\177'
+}
+
+# Run the CLI with the time limit, keep stdout for the caller, and
+# print stderr only after stripping control characters.
+stellar_cli() {
+  local err_file status
+  err_file=$(mktemp)
+  # TIMEOUT_CMD is either empty or a command plus its seconds,
+  # set just above, so the unquoted expansion is deliberate.
+  if $TIMEOUT_CMD stellar "$@" 2>"$err_file"; then
+    status=0
+  else
+    status=$?
+  fi
+  if [ -s "$err_file" ]; then
+    print_clean "$(cat "$err_file")" >&2
+    echo >&2
+  fi
+  rm -f "$err_file"
+  return "$status"
+}
+
+PAYER=$(stellar_cli keys address --config-dir "$CONFIG_DIR" "$PAYER_IDENTITY")
+FREELANCER=$(stellar_cli keys address --config-dir "$CONFIG_DIR" "$FREELANCER_IDENTITY")
 # The native XLM token contract on this network.
-TOKEN=$(stellar contract id asset --config-dir "$CONFIG_DIR" --asset native --network "$NETWORK" --rpc-url "$RPC_URL" --network-passphrase "$PASSPHRASE")
+TOKEN=$(stellar_cli contract id asset --config-dir "$CONFIG_DIR" --asset native --network "$NETWORK" --rpc-url "$RPC_URL" --network-passphrase "$PASSPHRASE")
 
 # Check the shapes before printing or using them. A CLI answer that
 # is not an address of the right kind means something is off with
@@ -142,7 +200,8 @@ echo "Wasm hash matches the published pin."
 DEADLINE=$(( $(date +%s) + 86400 ))
 
 echo "Deploying..."
-CONTRACT=$(stellar contract deploy \
+CONTRACT=$(stellar_cli contract deploy \
+  --no-cache \
   --config-dir "$CONFIG_DIR" \
   --wasm "$WASM" \
   --source "$PAYER_IDENTITY" \
@@ -170,7 +229,9 @@ echo "Contract:   $CONTRACT"
 # still prints like a success, or turn a read into a paid send.
 invoke() {
   local source="$1"; shift
-  stellar contract invoke \
+  local out status
+  if out=$(stellar_cli contract invoke \
+    --no-cache \
     --config-dir "$CONFIG_DIR" \
     --send yes \
     --id "$CONTRACT" \
@@ -180,12 +241,22 @@ invoke() {
     --network-passphrase "$PASSPHRASE" \
     --inclusion-fee 100000 \
     --resource-fee 50000000 \
-    -- "$@"
+    -- "$@" 2>&1); then
+    status=0
+  else
+    status=$?
+  fi
+  if [ -n "$out" ]; then
+    print_clean "$out"
+    echo
+  fi
+  return "$status"
 }
 
 invoke_view() {
   local source="$1"; shift
-  stellar contract invoke \
+  stellar_cli contract invoke \
+    --no-cache \
     --config-dir "$CONFIG_DIR" \
     --send no \
     --id "$CONTRACT" \
@@ -245,7 +316,8 @@ echo "Both sides settle 60/40..."
 # the second signer through the auth entries it builds from simulation;
 # for the demo both identities are local. Pass the identity name, never
 # the secret key itself, so no secret lands in the process list.
-stellar contract invoke \
+if RESOLVE_OUT=$(stellar_cli contract invoke \
+  --no-cache \
   --config-dir "$CONFIG_DIR" \
   --send yes \
   --id "$CONTRACT" \
@@ -256,7 +328,16 @@ stellar contract invoke \
   --network-passphrase "$PASSPHRASE" \
   --inclusion-fee 100000 \
   --resource-fee 50000000 \
-  -- resolve --index 1 --freelancer_bps 6000
+  -- resolve --index 1 --freelancer_bps 6000 2>&1); then
+  RESOLVE_STATUS=0
+else
+  RESOLVE_STATUS=$?
+fi
+print_clean "$RESOLVE_OUT"
+echo
+if [ "$RESOLVE_STATUS" -ne 0 ]; then
+  exit "$RESOLVE_STATUS"
+fi
 
 FINAL=$(invoke_view "$PAYER_IDENTITY" get_job)
 # Do not print a settled-looking final state, or Done, on a job that
@@ -281,7 +362,8 @@ check(int(job["review_window"]) == 3600, "review window")
 check(int(job["deadline"]) == int(os.environ["DEADLINE"]), "deadline")
 check(int(job["fund_by"]) == int(os.environ["DEADLINE"]), "fund by")
 ' <<< "$FINAL"
-BALANCE=$(stellar contract invoke \
+BALANCE=$(stellar_cli contract invoke \
+  --no-cache \
   --config-dir "$CONFIG_DIR" \
   --send no \
   --id "$TOKEN" \

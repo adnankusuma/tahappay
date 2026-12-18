@@ -9,7 +9,8 @@ window.__tahapPayLoadTimer = setTimeout(function () {
   var result = document.getElementById("result");
   if (result && !result.textContent) {
     result.textContent =
-      "The page scripts did not finish loading, so job lookup is " +
-      "unavailable. Reload the page to try again.";
+      "The page scripts have not finished loading yet, so job " +
+      "lookup is not ready. Wait a moment, or reload the page " +
+      "to try again.";
   }
 }, 8000);

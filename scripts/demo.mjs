@@ -29,6 +29,7 @@ import {
   nativeToScVal,
   scValToNative,
   authorizeEntry,
+  Asset,
   inspectAuthEntry,
   hash,
 } from "@stellar/stellar-sdk";
@@ -44,6 +45,19 @@ if (!nodeOk) {
     `Node 22.12 to 22.x, or 24 or newer, required; running ${process.versions.node}`,
   );
 }
+// A planted CA bundle or proxy would let one party answer for
+// both the RPC and Horizon, which defeats the cross-checks below
+// that compare the two services against each other. Refuse to run
+// with any of them set instead of trusting the answers.
+for (const name of [
+  "NODE_EXTRA_CA_CERTS",
+  "http_proxy", "https_proxy", "all_proxy",
+  "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+]) {
+  if (name in process.env) {
+    throw new Error(`refusing to run with ${name} set; unset it and try again`);
+  }
+}
 const RPC_URL = process.env.RPC_URL ?? "https://soroban-testnet.stellar.org";
 {
   const rpcUrl = new URL(RPC_URL);
@@ -56,6 +70,7 @@ const RPC_URL = process.env.RPC_URL ?? "https://soroban-testnet.stellar.org";
   }
 }
 const PASSPHRASE = Networks.TESTNET;
+const NATIVE_TOKEN_ID = Asset.native().contractId(PASSPHRASE);
 const server = new rpc.Server(RPC_URL, { timeout: 15000 });
 
 const payer = Keypair.random();
@@ -86,17 +101,20 @@ function expectedCall(tx) {
   };
 }
 
-function subInvocationNames(invocation, names = []) {
+function subInvocations(invocation, found = []) {
   for (const sub of invocation.subInvocations ?? []) {
     const fn = sub.function;
-    names.push(
+    found.push(
       fn.type === "sorobanAuthorizedFunctionTypeContractFn"
-        ? fn.contractFn.functionName.toString()
-        : fn.type,
+        ? {
+            name: fn.contractFn.functionName.toString(),
+            contract: Address.fromScAddress(fn.contractFn.contractAddress).toString(),
+          }
+        : { name: fn.type, contract: null },
     );
-    subInvocationNames(sub, names);
+    subInvocations(sub, found);
   }
-  return names;
+  return found;
 }
 
 function checkAuthEntry(entry, expected, allowSubInvocations = false) {
@@ -131,11 +149,18 @@ function checkAuthEntry(entry, expected, allowSubInvocations = false) {
     throw new Error("refusing to sign auth entry with sub-invocations");
   }
   if (allowSubInvocations) {
-    // The only legitimate sub-invocation under a source-account
-    // entry in this demo is the token transfer inside fund.
-    const names = subInvocationNames(invocation);
-    if (names.length > 2 || names.some((name) => name !== "transfer")) {
-      throw new Error(`refusing to sign auth entry with sub-invocations: ${names}`);
+    // The only legitimate sub-invocations under a source-account
+    // entry in this demo are native token transfers: the funding
+    // transfer in, and the payout transfers out. A transfer on any
+    // other contract is not part of this demo.
+    const subs = subInvocations(invocation);
+    if (
+      subs.length > 2 ||
+      subs.some((sub) => sub.name !== "transfer" || sub.contract !== NATIVE_TOKEN_ID)
+    ) {
+      throw new Error(
+        `refusing to sign auth entry with sub-invocations: ${subs.map((s) => `${s.contract}.${s.name}`)}`,
+      );
     }
   }
 }
@@ -204,6 +229,24 @@ function checkPrepared(tx, prepared) {
   const afterMax = prepared.timeBounds?.maxTime ?? "0";
   if (afterMax !== beforeMax) {
     throw new Error("refusing to sign: prepared expiry changed");
+  }
+  const beforeMin = tx.timeBounds?.minTime ?? "0";
+  const afterMin = prepared.timeBounds?.minTime ?? "0";
+  if (afterMin !== beforeMin) {
+    throw new Error("refusing to sign: prepared start time changed");
+  }
+  const memoOf = (t) => {
+    const value = t.memo?.value;
+    const text = value == null ? "" : Buffer.isBuffer(value) ? value.toString("hex") : String(value);
+    return `${t.memo?.type ?? "none"}:${text}`;
+  };
+  if (memoOf(prepared) !== memoOf(tx)) {
+    throw new Error("refusing to sign: prepared memo changed");
+  }
+  const ledgerOf = (t) =>
+    `${t.ledgerBounds?.minLedger ?? 0}:${t.ledgerBounds?.maxLedger ?? 0}`;
+  if (ledgerOf(prepared) !== ledgerOf(tx)) {
+    throw new Error("refusing to sign: prepared ledger bounds changed");
   }
 }
 
@@ -435,10 +478,7 @@ console.log("WASM uploaded:", uploadHash);
 
 // Deploy one job: milestones of 3 and 7 XLM, one-hour review window,
 // deadline tomorrow. The token is the native XLM contract.
-const nativeToken = Address.fromString(
-  // Derived below from the network instead of hardcoding an id.
-  (await import("@stellar/stellar-sdk")).Asset.native().contractId(PASSPHRASE),
-);
+const nativeToken = Address.fromString(NATIVE_TOKEN_ID);
 const deadline = Math.floor(Date.now() / 1000) + 86400;
 const deployTx = await buildTx(
   payer,

@@ -34,16 +34,18 @@ no indexer.
 ## It runs
 
 Testnet contract:
-CAKECUZ3EP5OHLDU5MIUYCG6COWWGYCZCGDKUPDJI67GNXTSS2HTN42V
+CBKNZAFT67BOVL25HZMDA6CUJECNBGWEE5VDTUOQ7XYOAA3YHRA6PJQO
 
 That job funded 10 XLM across two milestones. The first was submitted
 and approved. The second was submitted, disputed, and settled 60/40
 with both signatures. The seven core job transaction hashes are in the README,
 and the contract balance ended at zero.
 
-To run it yourself: stellar contract build --locked, npm ci, then node
-scripts/demo.mjs. The demo makes its own testnet accounts, so there is
-nothing to set up first. There is also a static page in web/ that reads TahapPay jobs from
+To run it yourself, first check the prerequisites in the README
+(Rust, Stellar CLI, and Node versions). Then: stellar contract build
+--locked, npm ci, then node scripts/demo.mjs. The demo makes its own
+testnet accounts, so there are no accounts or keys to set up first.
+There is also a static page in web/ that reads TahapPay jobs from
 Soroban RPC after checking the contract code against the published
 wasm hash. Repository: https://github.com/adnankusuma/tahappay
 

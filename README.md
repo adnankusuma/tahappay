@@ -112,16 +112,30 @@ stellar keys generate freelancer --network testnet --fund
 bash scripts/demo.sh
 ```
 
+The shell demo needs Stellar CLI 30.1.0, the version the recorded
+run used. Generate the identities from a normal shell, with no
+`XDG_CONFIG_HOME` set, so they land in `.config/stellar` under your
+account home directory; that is where the script reads them from,
+by an explicit config directory taken from the passwd entry. The
+script clears `STELLAR_` variables and the `XDG_` directory
+variables from its environment, so neither can redirect it. It
+refuses to run, rather than guess, when a `.env` file sits in the
+repo root or any directory above it, when a `.stellar` entry or a
+`.cargo/config` or `.cargo/config.toml` sits in the repo root, or
+when `HOME` differs from the home directory in the passwd entry,
+because cargo, rustup, and the CLI cache still follow `HOME` even
+with the identities pinned.
+
 A run from 18 December 2026, if you would rather inspect than deploy:
 
-- Contract: `CAKECUZ3EP5OHLDU5MIUYCG6COWWGYCZCGDKUPDJI67GNXTSS2HTN42V`
-- Deploy: `f3ca66261606212878c79de314642532a8724dbaaaf398e2ffc5242d271093ef`
-- Fund: `a4ef8540e9fe0f23437da8e3a9bf594848f16ca4753f092b4fedfc189b804d33`
-- Submit milestone 1: `fba8a4aa7e8d14951fb9fbcb5bf4d03345e9a4fbbde710bb75b6b0773d64bb31`
-- Approve milestone 1: `f733674687345a88fdf5dac5236c8552f0a0f562e17560fb4dc49082a7b4a01d`
-- Submit milestone 2: `45491682b5d8156d79bf22f20511e8967abf62702e5b514c9998874534e06b1a`
-- Dispute milestone 2: `40ce4307c7d2eb6303a44ea4162ecdad429632d84211388b72ec10686758a3f4`
-- Resolve 60/40: `1e6bfa91bd247513cfa55c4d4d0aeeccd85eba5c2f5dce3210a56d9af3e05823`
+- Contract: `CBKNZAFT67BOVL25HZMDA6CUJECNBGWEE5VDTUOQ7XYOAA3YHRA6PJQO`
+- Deploy: `1975cae429cffc8362b4edcd07b67c13c3f07d7c48aec3f5e0d31d0da5e21115`
+- Fund: `1023ca57724d3f5a6b0a21b0badb5276a2833340505049b9d6b81a21246a7512`
+- Submit milestone 1: `bab373bb724a3fa8adc1e6220f25304c7740a7700012dba4ccc2241fbd954d51`
+- Approve milestone 1: `b61a65469ba7d9f19f252748ed9061949812d54ef79db61d07239ddf0e275097`
+- Submit milestone 2: `fdb5d912bd116d4a999756f377f074afd669024d710ada3b77bacb48f81769d8`
+- Dispute milestone 2: `d41164c124f2285337f3bcd339a2ca204fc2e7ac1016f64f5d63bcb08f17fd38`
+- Resolve 60/40: `397f480cf9f27a797f9ad365161cddd1507fcec357895bc8894be2a082b75fd6`
 
 Contract wasm hash: `8a8c6a0cdeb282864747287fd3345eabfacae6193f93791a20ad74aec65a3f66`. The web page refuses to
 render a job whose contract code does not match this hash.

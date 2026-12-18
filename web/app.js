@@ -165,11 +165,37 @@
     return value.toLocaleString("en-US") + " base units";
   }
 
+  function humanWindow(seconds) {
+    const days = Math.floor(seconds / 86400);
+    const hours = Math.floor((seconds % 86400) / 3600);
+    const minutes = Math.floor((seconds % 3600) / 60);
+    const rest = seconds % 60;
+    const parts = [];
+    if (days) parts.push(days + (days === 1 ? " day" : " days"));
+    if (hours) parts.push(hours + (hours === 1 ? " hour" : " hours"));
+    if (minutes) parts.push(minutes + (minutes === 1 ? " minute" : " minutes"));
+    if (rest || parts.length === 0) parts.push(rest + (rest === 1 ? " second" : " seconds"));
+    return parts.join(" ");
+  }
+
   function el(tag, text, className) {
     const node = document.createElement(tag);
     if (className) node.className = className;
     node.textContent = text;
     return node;
+  }
+
+  function submittedCell(m, reviewWindow) {
+    if (m.submittedAt <= 0) return el("td", "\u2014");
+    const cell = el("td", new Date(m.submittedAt * 1000).toLocaleString());
+    if (m.state === "Submitted") {
+      cell.append(
+        document.createElement("br"),
+        "review window ends " +
+          new Date((m.submittedAt + reviewWindow) * 1000).toLocaleString(),
+      );
+    }
+    return cell;
   }
 
   function render(rawJob, contractId, tokenBalance, tokenKind, ledger) {
@@ -189,8 +215,13 @@
       "Token ", el("span", job.token, "mono"),
       document.createElement("br"),
       "Total " + units(job.total) + " \u00b7 " +
-        (job.funded ? "funded" : "not funded yet") +
-        " \u00b7 review window " + job.reviewWindow + " seconds" +
+        (job.funded
+          ? "funded"
+          : Math.floor(Date.now() / 1000) >= job.fundBy
+            ? "not funded, and the fund-by time has passed, so funding has closed"
+            : "not funded yet") +
+        " \u00b7 review window " + humanWindow(job.reviewWindow) +
+        " (" + job.reviewWindow + " seconds)" +
         " \u00b7 fund by " + new Date(job.fundBy * 1000).toLocaleString() +
         " \u00b7 deadline " + new Date(job.deadline * 1000).toLocaleString() +
         " (your local time)", 
@@ -221,9 +252,7 @@
         el("td", units(m.amount)),
         el("td", m.state, "state " + m.state.toLowerCase()),
         el("td", m.proof, "mono"),
-        el("td", m.submittedAt > 0
-          ? new Date(m.submittedAt * 1000).toLocaleString()
-          : "\u2014"),
+        submittedCell(m, job.reviewWindow),
       );
       body.append(row);
     });
@@ -384,6 +413,14 @@
       const owed = checked.milestones
         .filter((m) => ["Pending", "Submitted", "Disputed"].includes(m.state))
         .reduce((sum, m) => sum + m.amount, 0n);
+      if (checked.funded && tokenBalance < owed &&
+          balanceSim.latestLedger < sim.latestLedger) {
+        // The balance was read at an earlier ledger than the job,
+        // so it can predate the funding or a payout the job read
+        // already reflects. That pairing cannot prove the escrow
+        // is short; ask for a fresh lookup instead of refusing.
+        throw ledgerMoved();
+      }
       if (checked.funded && tokenBalance < owed) {
         // A payout landing between the job read and the balance
         // read, inside the ledger tolerance above, pairs the older
@@ -431,17 +468,24 @@
           "balance cannot be trusted. Try again.",
         );
       }
-      render(rawJob, contractId, tokenBalance, tokenKind, sim.latestLedger);
+      render(rawJob, contractId, tokenBalance, tokenKind, instanceLedger);
     } catch (err) {
       if (seq !== lookupSeq) return;
       console.error(err);
       showError(err.userMessage ??
-        "Could not read that job. Check the contract id and try again.");
+        "Could not read that job. The connection or the RPC service " +
+        "may have failed; check your connection and try again. " +
+        "If it keeps failing, check the contract id as well.");
     } finally {
       if (seq === lookupSeq) {
         button.disabled = false;
         input.disabled = false;
-        input.focus();
+        // Only take focus back when nothing else holds it. The
+        // reader may have moved on to another control or selected
+        // text while the lookup ran, and that is theirs to keep.
+        if (!document.activeElement || document.activeElement === document.body) {
+          input.focus();
+        }
       }
     }
   }
@@ -458,7 +502,7 @@
   // HTML so it cannot be pressed before this script attaches, and
   // is enabled here.
   clearTimeout(window.__tahapPayLoadTimer);
-  if (result.textContent.includes("did not finish loading")) {
+  if (result.textContent.includes("have not finished loading yet")) {
     result.replaceChildren();
   }
   button.disabled = false;
